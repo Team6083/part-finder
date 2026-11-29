@@ -27,8 +27,14 @@ def setUpModule():
     # (it would otherwise be a real network call). StorefrontProductTest re-enables it.
     patcher = mock.patch("parsers._storefront_product",
                          side_effect=RuntimeError("Storefront API disabled in tests"))
+    global _storefront_patcher
+    _storefront_patcher = patcher
     patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
+
+
+def tearDownModule():
+    # Not unittest.addModuleCleanup: pytest doesn't run those, so the patch would leak.
+    _storefront_patcher.stop()
 
 
 def _resp(status=200, payload=None, json_error=False):
@@ -1015,10 +1021,10 @@ class StorefrontProductTest(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["json"]["variables"], {"handle": "mk5n", "after": None})
         self.assertEqual(out, [
             {"name": "MK5n – Kraken", "sku": "", "price": "395.00", "in_stock": True,
-             "stock_status": "in_stock", "source": "shopify_storefront",
+             "stock_status": "in_stock", "source": "shopify_rest",
              "url": "https://s.com/products/mk5n?variant=11"},
             {"name": "MK5n – NEO", "sku": "", "price": "400.00", "in_stock": False,
-             "stock_status": "out_of_stock", "source": "shopify_storefront",
+             "stock_status": "out_of_stock", "source": "shopify_rest",
              "url": "https://s.com/products/mk5n?variant=22"},
         ])
 
@@ -1053,6 +1059,44 @@ class StorefrontProductTest(unittest.TestCase):
             self.assertEqual(out[0]["price"], "9.99")
 
     @mock.patch("parsers.requests.post")
+    def test_http_url_queries_https_api(self, post):
+        post.return_value = _resp(200, self.MK5N)
+        out = parse_shopify_rest("http://s.com/products/mk5n?variant=11")
+        self.assertTrue(post.call_args.args[0].startswith("https://s.com/api/"))
+        self.assertEqual(out[0]["url"], "http://s.com/products/mk5n?variant=11")
+
+    @mock.patch("parsers.requests.post")
+    def test_percent_encoded_handle_is_decoded(self, post):
+        post.return_value = _resp(200, self.MK5N)
+        parse_shopify_rest("https://s.com/products/mk%35n")
+        self.assertEqual(post.call_args.kwargs["json"]["variables"]["handle"], "mk5n")
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("parsers.requests.post")
+    def test_trailing_slash(self, post, fetch):
+        post.return_value = _resp(200, self.MK5N)
+        out = parse_shopify_rest("https://s.com/products/mk5n/")
+        self.assertEqual(post.call_args.kwargs["json"]["variables"]["handle"], "mk5n")
+        self.assertEqual(out[0]["url"], "https://s.com/products/mk5n?variant=11")
+        post.return_value = _resp(403)
+        fetch.return_value.json.return_value = {"title": "X", "variants": [
+            {"id": 1, "sku": "", "title": "Default Title", "price": 100, "available": True}]}
+        parse_shopify_rest("https://s.com/products/mk5n/")
+        fetch.assert_called_once_with("https://s.com/products/mk5n.js")
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("parsers.requests.post")
+    def test_api_429_shows_retry_after_and_warns(self, post, fetch):
+        r = _resp(429)
+        r.headers = {"Retry-After": "30"}
+        post.return_value = r
+        fetch.side_effect = requests.HTTPError("429 from .js")
+        with self.assertLogs("parsers", "WARNING") as logs, self.assertRaises(requests.HTTPError):
+            parse_shopify_rest("https://s.com/products/mk5n")
+        self.assertIn("Storefront API failed", logs.output[0])
+        self.assertIn("(Retry-After: 30)", logs.output[0])
+
+    @mock.patch("parsers.requests.post")
     def test_paginates_variants(self, post):
         post.side_effect = [
             _resp(200, _sf_product("Big", [(1, "A", "a", True, "1")], has_next=True, cursor="c1")),
@@ -1080,7 +1124,7 @@ class StorefrontProductTest(unittest.TestCase):
                         "?variant=50697776496941", rules, allow_generic=False)
         out, err = fn(q)
         self.assertIsNone(err)
-        self.assertEqual([(r["price"], r["source"]) for r in out], [("395.00", "shopify_storefront")])
+        self.assertEqual([(r["price"], r["source"]) for r in out], [("395.00", "shopify_rest")])
 
 if __name__ == "__main__":
     unittest.main()

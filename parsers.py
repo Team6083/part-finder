@@ -4,7 +4,7 @@ import os
 import requests
 from decimal import Decimal, InvalidOperation
 from bs4 import BeautifulSoup
-from urllib.parse import urlparse, urljoin, parse_qs
+from urllib.parse import urlparse, urljoin, parse_qs, unquote
 from urllib3.util import parse_url
 
 log = logging.getLogger(__name__)
@@ -94,16 +94,20 @@ def safe_get(url, max_bytes=MAX_BODY_BYTES, timeout=10):
     raise FetchError("too many redirects")
 
 
-def _fetch(url, **kwargs):
-    r = safe_get(url, **kwargs)
+def _raise_for_status(r) -> None:
+    """r.raise_for_status(), with the store's Retry-After (e.g. on a 429) in the error the server logs."""
     try:
         r.raise_for_status()
     except requests.HTTPError as e:
-        # Surface the store's Retry-After (e.g. on a 429) in the error, which the server logs.
         retry_after = (r.headers.get("Retry-After") or "")[:64]
         if retry_after:
             raise requests.HTTPError(f"{e} (Retry-After: {retry_after})", response=r) from e
         raise
+
+
+def _fetch(url, **kwargs):
+    r = safe_get(url, **kwargs)
+    _raise_for_status(r)
     return r
 
 
@@ -157,7 +161,7 @@ def storefront_graphql(base: str, query: str, variables: dict,
     if r.status_code in _REDIRECT_CODES:
         r.close()
         raise FetchError(f"unexpected redirect from {endpoint}")
-    r.raise_for_status()
+    _raise_for_status(r)
     read_capped(r, MAX_BODY_BYTES)
     body = r.json()
     if body.get("errors"):
@@ -220,35 +224,45 @@ def _rest_product(clean: str):
 def parse_shopify_rest(url, variant_urls: bool = True) -> list[dict]:
     """Fetch the variants of a Shopify product page URL.
 
-    Tries the Storefront GraphQL API first (``source`` "shopify_storefront"): /products/{handle}.js
-    is rate limited for datacenter IPs. Only when the API itself fails (disabled, errors,
-    unreachable) does it read .js (``source`` "shopify_rest"). The API answering that no such
-    product exists is final: a NoProductError, without a .js request.
+    Tries the Storefront GraphQL API first: /products/{handle}.js is rate limited for
+    datacenter IPs. Only when the API itself fails (disabled, errors, unreachable) does it
+    read .js. The API answering that no such product exists is final: a NoProductError,
+    without a .js request. ``source`` is "shopify_rest" either way, so a lookup's output
+    doesn't depend on which of the two answered (the debug log says).
 
     A ``?variant=<id>`` URL returns only that variant (all of them if the id isn't on the
     product). ``variant_urls=False`` keeps ``url`` as given for every variant; SKU lookups use
     it so their url matches a fresh Storefront search's ``/products/{handle}``.
     """
     parsed = urlparse(url)
-    clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    # rstrip: /products/h/ is the same product; "or '/'" keeps a bare host from becoming host.js
+    clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/') or '/'}"
     for suffix in (".json", ".js"):
         if clean.endswith(suffix):
             clean = clean[:-len(suffix)]
             break
-    head, sep, handle = clean.rpartition("/products/")
+    _, sep, handle = clean.rpartition("/products/")
+    # The path is still percent-encoded (non-ASCII handles copied from a browser), and
+    # product(handle:) doesn't decode: "wcp%2D1838" is null where "wcp-1838" is found.
+    handle = unquote(handle)
     product = None
     if sep and handle and "/" not in handle:
         try:
-            product = _storefront_product(f"{parsed.scheme}://{parsed.netloc}", handle)
+            # Always https: Shopify 301s http:// API calls to https, and redirects are refused.
+            product = _storefront_product(f"https://{parsed.netloc}", handle)
         except Exception as e:
-            log.debug("Storefront API failed for %s (%s); trying .js", url, e)
+            # Warning, not debug: if the API breaks for every lookup, the error that reaches the
+            # server log is the .js 429 that follows, which hides this cause.
+            log.warning("Storefront API failed for %s (%s); trying .js", url, e)
         else:
             if product is None:
                 raise NoProductError(f"product {handle} not found on {parsed.netloc}")
+            log.debug("Storefront API hit for %s", url)
     if product is not None:
-        (title, variants), source = product, "shopify_storefront"
+        title, variants = product
     else:
-        (title, variants), source = _rest_product(clean), "shopify_rest"
+        title, variants = _rest_product(clean)
+        log.debug(".js hit for %s", url)
     if not variants:
         raise NoProductError("No variants found")
     # With several variants, each result links to its own ?variant= URL (SDS has no SKUs,
@@ -265,7 +279,7 @@ def parse_shopify_rest(url, variant_urls: bool = True) -> list[dict]:
             "price":        v["price"],
             "in_stock":     v["available"],
             "stock_status": "in_stock" if v["available"] else "out_of_stock",
-            "source":       source,
+            "source":       "shopify_rest",
             "url":          f"{clean}?variant={v['id']}" if multi and v["id"] else url,
         })
     return results

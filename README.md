@@ -159,7 +159,7 @@ capped at 5 MB. Error messages to clients are fixed strings (`not found`, `unsup
   "price": "9.99",
   "in_stock": true,
   "stock_status": "in_stock",
-  "source": "shopify_storefront",
+  "source": "shopify_rest",
   "url": "https://wcproducts.com/products/wcp-1838",
   "error": ""
 }
@@ -192,15 +192,15 @@ With a cache, the UPC → product page mapping goes in the URL map like SKUs do.
 Direct URLs from any supported store are also accepted.
 On Shopify stores (WCP, AndyMark, ThriftyBot, SDS), a URL with `?variant=<id>` returns only
 that variant; without it every variant is returned, each with its own `?variant=` URL.
-
-Shopify products are read through the Storefront GraphQL API (`product(handle:)`,
-`source: shopify_storefront`). The theme's `/products/{handle}.js` (`source: shopify_rest`) is
-only used when the API call itself fails: stores' Cloudflare bot protection answers 429 to `.js`
-from datacenter IPs, while the API stays reachable. If the API says no product has that handle,
-the lookup is `not found` without trying `.js`, so an old handle that the store redirects to a
-renamed product is not followed.
-On the CLI, unknown URLs fall back to auto-detection (Shopify REST or JSON-LD). `serve` never
+On the CLI, unknown URLs fall back to auto-detection (Shopify product lookup or JSON-LD). `serve` never
 fetches hosts that no rule names: unknown URLs and unmatched inputs return an error.
+
+Shopify products are read through the Storefront GraphQL API (`product(handle:)`, always over
+https). The theme's `/products/{handle}.js` is only used when the API call itself fails (logged
+as a warning): stores' Cloudflare bot protection answers 429 to `.js` from datacenter IPs, while
+the API stays reachable. `source` is `shopify_rest` either way. If the API says no product has
+that handle, the lookup is `not found` without trying `.js`, so an old handle that the store
+redirects to a renamed product is not followed.
 
 ---
 
