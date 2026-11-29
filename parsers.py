@@ -1,9 +1,16 @@
 import json
+import logging
+import os
 import requests
 from decimal import Decimal, InvalidOperation
 from bs4 import BeautifulSoup
 from urllib.parse import urlparse, urljoin, parse_qs
 from urllib3.util import parse_url
+
+log = logging.getLogger(__name__)
+
+STOREFRONT_API_VERSION = os.environ.get("SHOPIFY_STOREFRONT_API_VERSION", "2026-07")
+MAX_VARIANT_PAGES = 25  # 100 variants per page
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -130,15 +137,97 @@ def variant_id(url) -> str | None:
     return v if v.isascii() and v.isdigit() else None
 
 
+def storefront_graphql(base: str, query: str, variables: dict,
+                       api_version: str = STOREFRONT_API_VERSION) -> dict:
+    """POST to a Shopify store's unauthenticated Storefront GraphQL API and return ``data``.
+
+    Shopify's documented API for programs, so stores' bot protection lets it through
+    where the theme's /products/{handle}.js answers 429 (seen from datacenter IPs).
+    """
+    endpoint = f"{base}/api/{api_version}/graphql.json"
+    _check_url(endpoint)
+    r = requests.post(
+        endpoint,
+        json={"query": query, "variables": variables},
+        headers={**HEADERS, "Content-Type": "application/json"},
+        timeout=10,
+        allow_redirects=False,
+        stream=True,
+    )
+    if r.status_code in _REDIRECT_CODES:
+        r.close()
+        raise FetchError(f"unexpected redirect from {endpoint}")
+    r.raise_for_status()
+    read_capped(r, MAX_BODY_BYTES)
+    body = r.json()
+    if body.get("errors"):
+        raise ValueError(f"GraphQL errors: {body['errors']}")
+    return body["data"]
+
+
+PRODUCT_QUERY = """
+query ($handle: String!, $after: String) {
+  product(handle: $handle) {
+    title
+    variants(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id sku title availableForSale price { amount } }
+    }
+  }
+}
+"""
+
+
+def _storefront_product(base: str, handle: str):
+    """(title, variants) of a product through the Storefront API, or None if the store has
+    no product with that handle. Variants are normalized dicts (id, title, sku, price, available)."""
+    title, variants, after = "", [], None
+    for _ in range(MAX_VARIANT_PAGES):
+        product = storefront_graphql(base, PRODUCT_QUERY, {"handle": handle, "after": after}).get("product")
+        if product is None:
+            return None
+        title = product.get("title", "")
+        page = product["variants"]
+        for n in page["nodes"]:
+            variants.append({
+                "id":        str(n.get("id") or "").rsplit("/", 1)[-1],
+                "title":     n.get("title", ""),
+                "sku":       n.get("sku") or "",
+                "price":     format_price(n["price"]["amount"]),
+                "available": bool(n.get("availableForSale")),
+            })
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+    else:
+        log.warning("%s/products/%s has over %d variants; showing the first %d",
+                    base, handle, MAX_VARIANT_PAGES * 100, len(variants))
+    return title, variants
+
+
+def _rest_product(clean: str):
+    """(title, variants) from the theme's /products/{handle}.js, variants normalized as above."""
+    product = _fetch(f"{clean}.js").json()
+    return product.get("title", ""), [{
+        "id":        str(v.get("id") or ""),
+        "title":     v.get("title", ""),
+        "sku":       v.get("sku") or "",
+        "price":     format_cents(v.get("price")),
+        "available": bool(v.get("available", False)),
+    } for v in product.get("variants", [])]
+
+
 def parse_shopify_rest(url, variant_urls: bool = True) -> list[dict]:
-    """Fetch the variants of a Shopify product via the public /products/{handle}.js endpoint.
+    """Fetch the variants of a Shopify product page URL.
 
-    Unlike the .json endpoint, .js includes per-variant ``available``; its prices are
-    integer cents and the response root is the product itself. A ``?variant=<id>`` URL
-    returns only that variant (all of them if the id isn't on the product).
+    Tries the Storefront GraphQL API first (``source`` "shopify_storefront"): /products/{handle}.js
+    is rate limited for datacenter IPs. Only when the API itself fails (disabled, errors,
+    unreachable) does it read .js (``source`` "shopify_rest"). The API answering that no such
+    product exists is final: a NoProductError, without a .js request.
 
-    ``variant_urls=False`` keeps ``url`` as given for every variant; SKU lookups use it so
-    their url matches a fresh Storefront search's ``/products/{handle}``.
+    A ``?variant=<id>`` URL returns only that variant (all of them if the id isn't on the
+    product). ``variant_urls=False`` keeps ``url`` as given for every variant; SKU lookups use
+    it so their url matches a fresh Storefront search's ``/products/{handle}``.
     """
     parsed = urlparse(url)
     clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
@@ -146,8 +235,20 @@ def parse_shopify_rest(url, variant_urls: bool = True) -> list[dict]:
         if clean.endswith(suffix):
             clean = clean[:-len(suffix)]
             break
-    product = _fetch(f"{clean}.js").json()
-    variants = product.get("variants", [])
+    head, sep, handle = clean.rpartition("/products/")
+    product = None
+    if sep and handle and "/" not in handle:
+        try:
+            product = _storefront_product(f"{parsed.scheme}://{parsed.netloc}", handle)
+        except Exception as e:
+            log.debug("Storefront API failed for %s (%s); trying .js", url, e)
+        else:
+            if product is None:
+                raise NoProductError(f"product {handle} not found on {parsed.netloc}")
+    if product is not None:
+        (title, variants), source = product, "shopify_storefront"
+    else:
+        (title, variants), source = _rest_product(clean), "shopify_rest"
     if not variants:
         raise NoProductError("No variants found")
     # With several variants, each result links to its own ?variant= URL (SDS has no SKUs,
@@ -155,20 +256,17 @@ def parse_shopify_rest(url, variant_urls: bool = True) -> list[dict]:
     multi = variant_urls and len(variants) > 1
     wanted = variant_id(url)
     if wanted:
-        picked = [v for v in variants if str(v.get("id")) == wanted]
-        variants = picked or variants
-    title = product.get("title", "")
+        variants = [v for v in variants if v["id"] == wanted] or variants
     results = []
     for v in variants:
-        available = bool(v.get("available", False))
         results.append({
-            "name":         variant_name(title, v.get("title", "")),
-            "sku":          v.get("sku") or "",
-            "price":        format_cents(v.get("price")),
-            "in_stock":     available,
-            "stock_status": "in_stock" if available else "out_of_stock",
-            "source":       "shopify_rest",
-            "url":          f"{clean}?variant={v['id']}" if multi and v.get("id") else url,
+            "name":         variant_name(title, v["title"]),
+            "sku":          v["sku"],
+            "price":        v["price"],
+            "in_stock":     v["available"],
+            "stock_status": "in_stock" if v["available"] else "out_of_stock",
+            "source":       source,
+            "url":          f"{clean}?variant={v['id']}" if multi and v["id"] else url,
         })
     return results
 

@@ -331,7 +331,7 @@ class BodyCapAndRedirectTest(HostPolicyMixin, unittest.TestCase):
         r = _ok(b"x" * 100)
         post.return_value = r
         tool = ShopifyStorefrontTool("https://s.com")
-        with mock.patch("tools.MAX_BODY_BYTES", 10), self.assertRaises(FetchError):
+        with mock.patch("parsers.MAX_BODY_BYTES", 10), self.assertRaises(FetchError):
             tool._graphql("q", {})
         self.assertIs(post.call_args.kwargs["stream"], True)
 

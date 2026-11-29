@@ -159,7 +159,7 @@ capped at 5 MB. Error messages to clients are fixed strings (`not found`, `unsup
   "price": "9.99",
   "in_stock": true,
   "stock_status": "in_stock",
-  "source": "shopify_rest",
+  "source": "shopify_storefront",
   "url": "https://wcproducts.com/products/wcp-1838",
   "error": ""
 }
@@ -171,13 +171,13 @@ capped at 5 MB. Error messages to clients are fixed strings (`not found`, `unsup
 
 | SKU format | Store | Method |
 |---|---|---|
-| `WCP-XXXX` | [West Coast Products](https://wcproducts.com) | Shopify REST (SKU = handle) |
+| `WCP-XXXX` | [West Coast Products](https://wcproducts.com) | Shopify product by handle (SKU = handle), Storefront search fallback |
 | `am-XXXX` / `am-XXXX_VAR` | [AndyMark](https://www.andymark.com) | Shopify Storefront search, catalog fallback |
 | `REV-XX-XXXX` | [REV Robotics](https://www.revrobotics.com) | JSON-LD (SKU = URL handle) |
 | `TTB-XXXX` | [ThriftyBot](https://www.thethriftybot.com) | Shopify Storefront search, catalog fallback |
 | `XXXX-XXXX-XXXX` | [goBILDA](https://www.gobilda.com) | BigCommerce search + JSON-LD |
 | `XXXXXXXXXXXX` (12–14 digits) | UPC / EAN barcode: goBILDA, then REV Robotics | BigCommerce search by UPC, verified against the page's UPC (and, on REV variant pages, each option's UPC) |
-| (URL only) | [Swerve Drive Specialties](https://www.swervedrivespecialties.com) | Shopify REST — products have no SKUs, so only product URLs are accepted |
+| (URL only) | [Swerve Drive Specialties](https://www.swervedrivespecialties.com) | Shopify product by handle — products have no SKUs, so only product URLs are accepted |
 
 UPC lookup only covers goBILDA and REV Robotics. AndyMark and ThriftyBot have no barcodes
 set on their products. WCP does set Shopify variant barcodes, but UPC lookup there isn't implemented yet.
@@ -192,6 +192,13 @@ With a cache, the UPC → product page mapping goes in the URL map like SKUs do.
 Direct URLs from any supported store are also accepted.
 On Shopify stores (WCP, AndyMark, ThriftyBot, SDS), a URL with `?variant=<id>` returns only
 that variant; without it every variant is returned, each with its own `?variant=` URL.
+
+Shopify products are read through the Storefront GraphQL API (`product(handle:)`,
+`source: shopify_storefront`). The theme's `/products/{handle}.js` (`source: shopify_rest`) is
+only used when the API call itself fails: stores' Cloudflare bot protection answers 429 to `.js`
+from datacenter IPs, while the API stays reachable. If the API says no product has that handle,
+the lookup is `not found` without trying `.js`, so an old handle that the store redirects to a
+renamed product is not followed.
 On the CLI, unknown URLs fall back to auto-detection (Shopify REST or JSON-LD). `serve` never
 fetches hosts that no rule names: unknown URLs and unmatched inputs return an error.
 
@@ -231,7 +238,7 @@ automatically wrapped with `CachedTool`.
 part-finder/
 ├── main.py         # CLI entry point + serve subcommand
 ├── server.py       # FastAPI app
-├── parsers.py      # HTTP fetch, Shopify REST, JSON-LD
+├── parsers.py      # HTTP fetch, Shopify Storefront API / .js, JSON-LD
 ├── cache.py        # ResultCache, MemoryCache, FileCache
 ├── tools.py        # SearchTool and all store implementations
 ├── rules.py        # sku(), domain(), Rule, build_rules, resolve
