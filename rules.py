@@ -87,6 +87,9 @@ def build_rules(
         # Swerve Drive Specialties (Shopify): products have no SKUs, so URL lookups only.
         Rule(w(ShopifyHandleTool("https://www.swervedrivespecialties.com")),
              domain("swervedrivespecialties.com")),
+        # CTR Electronics: own parts use NN-NNNNNN SKUs. It also resells WCP parts, which stay on the WCP rule.
+        Rule(w(storefront("https://store.ctr-electronics.com")),
+             sku(r"^\d{2}-\d{6}$"),      domain("store.ctr-electronics.com")),
         # UPC-A / EAN-13 / GTIN-14 barcodes. Only the BigCommerce stores expose a UPC to search by;
         # goBILDA first since REV's search is much slower.
         # A miss is remembered for UPC_MISS_TTL: an unknown barcode costs a full search of both stores.

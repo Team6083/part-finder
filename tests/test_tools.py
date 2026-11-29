@@ -1126,5 +1126,29 @@ class StorefrontProductTest(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual([(r["price"], r["source"]) for r in out], [("395.00", "shopify_rest")])
 
+    @mock.patch("parsers.requests.post")
+    def test_ctre_url_end_to_end(self, post):
+        post.return_value = _resp(200, _sf_product("Pneumatic Control Module (PCM)", [
+            (1, "14-806777", "Default Title", True, "93.49")]))
+        rules = build_rules(MemoryCache())
+        fn, q = resolve("https://store.ctr-electronics.com/products/pneumatic-control-module",
+                        rules, allow_generic=False)
+        out, err = fn(q)
+        self.assertIsNone(err)
+        self.assertEqual([(r["sku"], r["price"]) for r in out], [("14-806777", "93.49")])
+        self.assertTrue(post.call_args.args[0].startswith("https://store.ctr-electronics.com/api/"))
+
+    @mock.patch("parsers.requests.post")
+    def test_ctre_sku_end_to_end(self, post):
+        post.return_value = _resp(200, {"data": {"search": {"nodes": [
+            _node("pneumatic-control-module", ["14-806777"])]}}})
+        fn, q = resolve("14-806777", build_rules(MemoryCache()), allow_generic=False)
+        r, err = fn(q)
+        self.assertIsNone(err)
+        self.assertEqual((r["sku"], r["url"]),
+                         ("14-806777", "https://store.ctr-electronics.com/products/pneumatic-control-module"))
+        self.assertTrue(post.call_args.args[0].startswith("https://store.ctr-electronics.com/api/"))
+
+
 if __name__ == "__main__":
     unittest.main()
