@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 from cache import ResultCache, UrlMap
 from parsers import (
     HEADERS, MAX_BODY_BYTES, FetchError, _check_url, NoProductError, _fetch, read_capped, safe_get, parse_shopify_rest, parse_json_ld,
-    format_price, variant_name,
+    format_price, variant_name, variant_id,
 )
 
 log = logging.getLogger(__name__)
@@ -75,9 +75,12 @@ class SearchTool(ABC):
 
 
 def normalize_url(url: str) -> str:
-    """Cache key for a URL: scheme, lowercase host and path only (no userinfo, query or fragment)."""
+    """Cache key for a URL: scheme, lowercase host and path, plus a numeric Shopify
+    ``variant`` id if present (no userinfo, other query parameters or fragment)."""
     p = urlparse(url)
-    return urlunparse((p.scheme.lower(), p.netloc.rpartition("@")[2].lower(), p.path, "", "", ""))
+    vid = variant_id(url)
+    return urlunparse((p.scheme.lower(), p.netloc.rpartition("@")[2].lower(), p.path, "",
+                       f"variant={vid}" if vid else "", ""))
 
 
 def is_miss(error: str | None) -> bool:
@@ -188,7 +191,7 @@ class ShopifyHandleTool(SearchTool):
 
     def search(self, sku):
         try:
-            variants = parse_shopify_rest(f"{self.base}/products/{sku.lower()}")
+            variants = parse_shopify_rest(f"{self.base}/products/{sku.lower()}", variant_urls=False)
             match = next((v for v in variants if v["sku"].upper() == sku.upper()), None)
             if match:
                 log.debug("%s: .js handle hit for %s", self.name, sku)
@@ -313,7 +316,7 @@ class ShopifyStorefrontTool(SearchTool):
 
     def _from_mapped_url(self, sku):
         def fetch_match(url):
-            return next((v for v in parse_shopify_rest(url)
+            return next((v for v in parse_shopify_rest(url, variant_urls=False)
                          if v["sku"].upper() == sku.upper()), None)
         match = mapped_lookup(self._url_map, self.base, sku, fetch_match, self.name)
         # Same source as a fresh search, so output doesn't change when the result cache expires.

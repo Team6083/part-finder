@@ -13,7 +13,7 @@ from cache import MemoryCache, FileCache, UrlMap
 from rules import build_rules, resolve
 from parsers import FetchError, format_cents, parse_shopify_rest
 from tools import (
-    CachedTool, ShopifyCatalogTool, ShopifyStorefrontTool, BigCommerceSearchTool,
+    CachedTool, ShopifyCatalogTool, ShopifyStorefrontTool, ShopifyHandleTool, BigCommerceSearchTool,
     UpcTool, normalize_upc, same_upc,
 )
 
@@ -57,6 +57,64 @@ class ShopifyRestTest(unittest.TestCase):
         self.assertEqual(out[0]["price"], "9.99")
         self.assertIs(out[0]["in_stock"], False)
         self.assertEqual(out[0]["stock_status"], "out_of_stock")
+
+
+class ShopifyVariantUrlTest(unittest.TestCase):
+    PRODUCT = {"title": "MK5n", "variants": [
+        {"id": 11, "sku": "", "title": "Kraken", "price": 39500, "available": True},
+        {"id": 22, "sku": "", "title": "NEO", "price": 40000, "available": False},
+    ]}
+
+    @mock.patch("parsers._fetch")
+    def test_variant_param_selects_one(self, fetch):
+        fetch.return_value.json.return_value = self.PRODUCT
+        out = parse_shopify_rest("https://s.com/products/mk5n?variant=22")
+        fetch.assert_called_once_with("https://s.com/products/mk5n.js")
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["name"], "MK5n – NEO")
+        self.assertEqual(out[0]["price"], "400.00")
+        self.assertEqual(out[0]["url"], "https://s.com/products/mk5n?variant=22")
+
+    @mock.patch("parsers._fetch")
+    def test_unknown_variant_returns_all(self, fetch):
+        fetch.return_value.json.return_value = self.PRODUCT
+        out = parse_shopify_rest("https://s.com/products/mk5n?variant=99")
+        self.assertEqual(len(out), 2)
+
+    @mock.patch("parsers._fetch")
+    def test_each_variant_gets_its_own_url(self, fetch):
+        fetch.return_value.json.return_value = self.PRODUCT
+        out = parse_shopify_rest("https://s.com/products/mk5n")
+        self.assertEqual([r["url"] for r in out], [
+            "https://s.com/products/mk5n?variant=11", "https://s.com/products/mk5n?variant=22"])
+
+    @mock.patch("parsers._fetch")
+    def test_sku_lookups_keep_product_url(self, fetch):
+        product = {"title": "Gear", "variants": [
+            {"id": 1, "sku": "WCP-1", "title": "A", "price": 100, "available": True},
+            {"id": 2, "sku": "WCP-2", "title": "B", "price": 200, "available": True}]}
+        fetch.return_value.json.return_value = product
+        r, _ = ShopifyHandleTool("https://s.com").search("WCP-2")
+        self.assertEqual(r["url"], "https://s.com/products/wcp-2")
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("tools.requests.post")
+    def test_mapped_sku_url_matches_fresh_search(self, post, fetch):
+        url_map = UrlMap(MemoryCache(), None)
+        url_map.set("https://s.com", "AM-2", "https://s.com/products/gear")
+        fetch.return_value.json.return_value = {"title": "Gear", "variants": [
+            {"id": 1, "sku": "am-1", "title": "A", "price": 100, "available": True},
+            {"id": 2, "sku": "am-2", "title": "B", "price": 200, "available": True}]}
+        r, _ = ShopifyStorefrontTool("https://s.com", url_map=url_map).search("AM-2")
+        post.assert_not_called()
+        self.assertEqual(r["url"], "https://s.com/products/gear")
+
+    def test_sds_routing(self):
+        rules = build_rules(MemoryCache())
+        fn, q = resolve("https://www.swervedrivespecialties.com/products/mk5n-swerve-module?variant=1",
+                        rules, allow_generic=False)
+        self.assertIn("swervedrivespecialties.com", fn.__self__.name)
+        self.assertTrue(q.endswith("?variant=1"))
 
 
 class CatalogRetryTest(unittest.TestCase):
