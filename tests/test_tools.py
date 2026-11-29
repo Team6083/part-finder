@@ -9,6 +9,7 @@ import stat
 import tempfile
 
 import main
+import parsers
 from cache import MemoryCache, FileCache, UrlMap
 from rules import build_rules, resolve
 from parsers import FetchError, format_cents, parse_shopify_rest
@@ -946,6 +947,36 @@ class TwoLayerCacheTest(unittest.TestCase):
             self.assertEqual(inner.search.call_count, 2)
             self.assertEqual(m.get("s", "A"), "https://s.com/products/a")
 
+
+
+class RetryAfterTest(unittest.TestCase):
+    @mock.patch("parsers.safe_get")
+    def test_retry_after_is_in_the_error(self, get):
+        r = _resp(429)
+        r.headers = {"Retry-After": "60"}
+        get.return_value = r
+        with self.assertRaises(requests.HTTPError) as ctx:
+            parsers._fetch("https://s.com/products/p.js")
+        self.assertIn("(Retry-After: 60)", str(ctx.exception))
+        self.assertIs(ctx.exception.response, r)  # mapped_lookup still sees the status
+
+    @mock.patch("parsers.safe_get")
+    def test_error_unchanged_without_retry_after(self, get):
+        get.return_value = _resp(503)
+        with self.assertRaises(requests.HTTPError) as ctx:
+            parsers._fetch("https://s.com/products/p.js")
+        self.assertEqual(str(ctx.exception), "HTTP 503")
+
+    @mock.patch("parsers.safe_get")
+    def test_server_log_shows_retry_after_but_client_does_not(self, get):
+        r = _resp(429)
+        r.headers = {"Retry-After": "60"}
+        get.return_value = r
+        tool = CachedTool(ShopifyHandleTool("https://s.com"), MemoryCache(), miss_ttl=600)
+        _, e = tool.search_url("https://s.com/products/p")
+        self.assertIn("Retry-After: 60", e)
+        from server import _public_error
+        self.assertEqual(_public_error(e), "upstream error")
 
 if __name__ == "__main__":
     unittest.main()

@@ -89,7 +89,14 @@ def safe_get(url, max_bytes=MAX_BODY_BYTES, timeout=10):
 
 def _fetch(url, **kwargs):
     r = safe_get(url, **kwargs)
-    r.raise_for_status()
+    try:
+        r.raise_for_status()
+    except requests.HTTPError as e:
+        # Surface the store's Retry-After (e.g. on a 429) in the error, which the server logs.
+        retry_after = (r.headers.get("Retry-After") or "")[:64]
+        if retry_after:
+            raise requests.HTTPError(f"{e} (Retry-After: {retry_after})", response=r) from e
+        raise
     return r
 
 
