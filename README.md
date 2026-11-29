@@ -1,7 +1,7 @@
 # part-finder
 
 Robotics parts price and stock lookup — CLI and HTTP API.
-Supports WCP, AndyMark, REV Robotics, ThriftyBot, goBILDA, and Swerve Drive Specialties (URL only).
+Supports WCP, AndyMark, REV Robotics, ThriftyBot, goBILDA, CTR Electronics, and Swerve Drive Specialties (URL only).
 
 ## Setup
 
@@ -176,6 +176,7 @@ capped at 5 MB. Error messages to clients are fixed strings (`not found`, `unsup
 | `REV-XX-XXXX` | [REV Robotics](https://www.revrobotics.com) | JSON-LD (SKU = URL handle) |
 | `TTB-XXXX` | [ThriftyBot](https://www.thethriftybot.com) | Shopify Storefront search, catalog fallback |
 | `XXXX-XXXX-XXXX` | [goBILDA](https://www.gobilda.com) | BigCommerce search + JSON-LD |
+| `XX-XXXXXX` (e.g. `14-806777`) | [CTR Electronics](https://store.ctr-electronics.com) | Shopify Storefront search, catalog fallback |
 | `XXXXXXXXXXXX` (12–14 digits) | UPC / EAN barcode: goBILDA, then REV Robotics | BigCommerce search by UPC, verified against the page's UPC (and, on REV variant pages, each option's UPC) |
 | (URL only) | [Swerve Drive Specialties](https://www.swervedrivespecialties.com) | Shopify product by handle — products have no SKUs, so only product URLs are accepted |
 
@@ -190,7 +191,7 @@ doesn't search both stores again. Upstream failures (timeouts, budget) are never
 With a cache, the UPC → product page mapping goes in the URL map like SKUs do.
 
 Direct URLs from any supported store are also accepted.
-On Shopify stores (WCP, AndyMark, ThriftyBot, SDS), a URL with `?variant=<id>` returns only
+On Shopify stores (WCP, AndyMark, ThriftyBot, CTRE, SDS), a URL with `?variant=<id>` returns only
 that variant; without it every variant is returned, each with its own `?variant=` URL.
 On the CLI, unknown URLs fall back to auto-detection (Shopify product lookup or JSON-LD). `serve` never
 fetches hosts that no rule names: unknown URLs and unmatched inputs return an error.

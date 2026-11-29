@@ -74,11 +74,14 @@ class RoutingTest(unittest.TestCase):
         self.assertIn("revrobotics.com", self.tool_for("HTTPS://WWW.REVROBOTICS.COM/rev-11-2159/"))
         self.assertIn("gobilda.com", self.tool_for("https://www.gobilda.com/x/?a=1"))
         self.assertIn("thethriftybot.com", self.tool_for("https://www.thethriftybot.com/products/y"))
+        self.assertIn("ctr-electronics.com",
+                      self.tool_for("https://store.ctr-electronics.com/products/pneumatic-control-module"))
 
     def test_skus_route(self):
         self.assertIn("wcproducts.com", self.tool_for("WCP-1838"))
         self.assertIn("andymark.com", self.tool_for("am-0255_15T"))
         self.assertIn("gobilda.com", self.tool_for("1310-0001-0001"))
+        self.assertIn("ctr-electronics.com", self.tool_for("14-806777"))
 
     def test_unknown_rejected_when_generic_disabled(self):
         for token in ("https://example.com/", "hello world", "WCP-1\n", "am-1/../x"):
@@ -92,7 +95,7 @@ class RoutingTest(unittest.TestCase):
     def test_allowed_hosts_from_rules(self):
         self.assertEqual(allowed_hosts(self.rules), {
             "wcproducts.com", "andymark.com", "revrobotics.com", "thethriftybot.com", "gobilda.com",
-            "swervedrivespecialties.com"})
+            "swervedrivespecialties.com", "store.ctr-electronics.com"})
 
 
 class FetchTest(HostPolicyMixin, unittest.TestCase):
