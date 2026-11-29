@@ -19,6 +19,24 @@ from tools import (
 )
 
 
+_real_storefront_product = parsers._storefront_product
+
+
+def setUpModule():
+    # Most tests here exercise the .js path; make the Storefront API "unavailable" by default
+    # (it would otherwise be a real network call). StorefrontProductTest re-enables it.
+    patcher = mock.patch("parsers._storefront_product",
+                         side_effect=RuntimeError("Storefront API disabled in tests"))
+    global _storefront_patcher
+    _storefront_patcher = patcher
+    patcher.start()
+
+
+def tearDownModule():
+    # Not unittest.addModuleCleanup: pytest doesn't run those, so the patch would leak.
+    _storefront_patcher.stop()
+
+
 def _resp(status=200, payload=None, json_error=False):
     r = mock.Mock(status_code=status, headers={})
     r.iter_content.side_effect = lambda *_a, **_k: iter([b""])
@@ -977,6 +995,136 @@ class RetryAfterTest(unittest.TestCase):
         self.assertIn("Retry-After: 60", e)
         from server import _public_error
         self.assertEqual(_public_error(e), "upstream error")
+
+
+def _sf_product(title, variants, has_next=False, cursor=None):
+    return {"data": {"product": {"title": title, "variants": {
+        "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+        "nodes": [{"id": f"gid://shopify/ProductVariant/{vid}", "sku": sku, "title": vt,
+                   "availableForSale": avail, "price": {"amount": amount}}
+                  for vid, sku, vt, avail, amount in variants],
+    }}}}
+
+
+@mock.patch("parsers._storefront_product", _real_storefront_product)
+class StorefrontProductTest(unittest.TestCase):
+    MK5N = _sf_product("MK5n", [(11, None, "Kraken", True, "395.0"), (22, None, "NEO", False, "400.0")])
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("parsers.requests.post")
+    def test_uses_storefront_api_and_skips_js(self, post, fetch):
+        post.return_value = _resp(200, self.MK5N)
+        out = parse_shopify_rest("https://s.com/products/mk5n")
+        fetch.assert_not_called()
+        self.assertTrue(post.call_args.args[0].startswith("https://s.com/api/"))
+        self.assertTrue(post.call_args.args[0].endswith("/graphql.json"))
+        self.assertEqual(post.call_args.kwargs["json"]["variables"], {"handle": "mk5n", "after": None})
+        self.assertEqual(out, [
+            {"name": "MK5n – Kraken", "sku": "", "price": "395.00", "in_stock": True,
+             "stock_status": "in_stock", "source": "shopify_rest",
+             "url": "https://s.com/products/mk5n?variant=11"},
+            {"name": "MK5n – NEO", "sku": "", "price": "400.00", "in_stock": False,
+             "stock_status": "out_of_stock", "source": "shopify_rest",
+             "url": "https://s.com/products/mk5n?variant=22"},
+        ])
+
+    @mock.patch("parsers.requests.post")
+    def test_variant_param_and_collection_path(self, post):
+        post.return_value = _resp(200, self.MK5N)
+        out = parse_shopify_rest("https://s.com/collections/swerve/products/mk5n.js?variant=22")
+        self.assertEqual(post.call_args.kwargs["json"]["variables"]["handle"], "mk5n")
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["url"], "https://s.com/collections/swerve/products/mk5n?variant=22")
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("parsers.requests.post")
+    def test_unknown_handle_is_final(self, post, fetch):
+        post.return_value = _resp(200, {"data": {"product": None}})
+        with self.assertRaises(parsers.NoProductError) as ctx:
+            parse_shopify_rest("https://s.com/products/nope")
+        fetch.assert_not_called()
+        from server import _public_error
+        self.assertEqual(_public_error(str(ctx.exception)), "not found")
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("parsers.requests.post")
+    def test_api_failure_falls_back_to_js(self, post, fetch):
+        fetch.return_value.json.return_value = {"title": "Bits", "variants": [
+            {"id": 5, "sku": "WCP-1", "title": "Default Title", "price": 999, "available": True}]}
+        for failure in (_resp(403), _resp(200, {"errors": [{"message": "denied"}]}),
+                        _resp(200, json_error=True), _resp(301)):
+            post.return_value = failure
+            out = parse_shopify_rest("https://s.com/products/wcp-1")
+            self.assertEqual(out[0]["source"], "shopify_rest")
+            self.assertEqual(out[0]["price"], "9.99")
+
+    @mock.patch("parsers.requests.post")
+    def test_http_url_queries_https_api(self, post):
+        post.return_value = _resp(200, self.MK5N)
+        out = parse_shopify_rest("http://s.com/products/mk5n?variant=11")
+        self.assertTrue(post.call_args.args[0].startswith("https://s.com/api/"))
+        self.assertEqual(out[0]["url"], "http://s.com/products/mk5n?variant=11")
+
+    @mock.patch("parsers.requests.post")
+    def test_percent_encoded_handle_is_decoded(self, post):
+        post.return_value = _resp(200, self.MK5N)
+        parse_shopify_rest("https://s.com/products/mk%35n")
+        self.assertEqual(post.call_args.kwargs["json"]["variables"]["handle"], "mk5n")
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("parsers.requests.post")
+    def test_trailing_slash(self, post, fetch):
+        post.return_value = _resp(200, self.MK5N)
+        out = parse_shopify_rest("https://s.com/products/mk5n/")
+        self.assertEqual(post.call_args.kwargs["json"]["variables"]["handle"], "mk5n")
+        self.assertEqual(out[0]["url"], "https://s.com/products/mk5n?variant=11")
+        post.return_value = _resp(403)
+        fetch.return_value.json.return_value = {"title": "X", "variants": [
+            {"id": 1, "sku": "", "title": "Default Title", "price": 100, "available": True}]}
+        parse_shopify_rest("https://s.com/products/mk5n/")
+        fetch.assert_called_once_with("https://s.com/products/mk5n.js")
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("parsers.requests.post")
+    def test_api_429_shows_retry_after_and_warns(self, post, fetch):
+        r = _resp(429)
+        r.headers = {"Retry-After": "30"}
+        post.return_value = r
+        fetch.side_effect = requests.HTTPError("429 from .js")
+        with self.assertLogs("parsers", "WARNING") as logs, self.assertRaises(requests.HTTPError):
+            parse_shopify_rest("https://s.com/products/mk5n")
+        self.assertIn("Storefront API failed", logs.output[0])
+        self.assertIn("(Retry-After: 30)", logs.output[0])
+
+    @mock.patch("parsers.requests.post")
+    def test_paginates_variants(self, post):
+        post.side_effect = [
+            _resp(200, _sf_product("Big", [(1, "A", "a", True, "1")], has_next=True, cursor="c1")),
+            _resp(200, _sf_product("Big", [(2, "B", "b", True, "2")])),
+        ]
+        out = parse_shopify_rest("https://s.com/products/big")
+        self.assertEqual([r["sku"] for r in out], ["A", "B"])
+        self.assertEqual(post.call_args.kwargs["json"]["variables"]["after"], "c1")
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("parsers.requests.post")
+    def test_non_product_url_goes_straight_to_js(self, post, fetch):
+        fetch.return_value.json.return_value = {"title": "X", "variants": [
+            {"id": 1, "sku": "", "title": "Default Title", "price": 100, "available": True}]}
+        parse_shopify_rest("https://s.com/some/page")
+        post.assert_not_called()
+
+    @mock.patch("parsers.requests.post")
+    def test_sds_url_end_to_end(self, post):
+        post.return_value = _resp(200, _sf_product("MK5n Swerve Module", [
+            (50697776496941, None, "Kraken X60 / Molded Spike Grip / Unassembled", True, "395.0"),
+            (50697776529709, None, "Kraken X60 / Molded Spike Grip / Preassembled", True, "455.0")]))
+        rules = build_rules(MemoryCache())
+        fn, q = resolve("https://www.swervedrivespecialties.com/products/mk5n-swerve-module"
+                        "?variant=50697776496941", rules, allow_generic=False)
+        out, err = fn(q)
+        self.assertIsNone(err)
+        self.assertEqual([(r["price"], r["source"]) for r in out], [("395.00", "shopify_rest")])
 
 if __name__ == "__main__":
     unittest.main()

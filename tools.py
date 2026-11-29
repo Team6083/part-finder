@@ -13,12 +13,10 @@ from bs4 import BeautifulSoup
 from cache import ResultCache, UrlMap
 from parsers import (
     HEADERS, MAX_BODY_BYTES, FetchError, _check_url, NoProductError, _fetch, read_capped, safe_get, parse_shopify_rest, parse_json_ld,
-    format_price, variant_name, variant_id,
+    format_price, variant_name, variant_id, storefront_graphql, STOREFRONT_API_VERSION,
 )
 
 log = logging.getLogger(__name__)
-
-STOREFRONT_API_VERSION = os.environ.get("SHOPIFY_STOREFRONT_API_VERSION", "2026-07")
 
 
 def mapped_lookup(url_map: UrlMap | None, base: str, sku: str, fetch_match, name: str):
@@ -165,10 +163,10 @@ class GenericUrlTool(SearchTool):
         if "cdn.shopify.com" in html or "window.Shopify" in html:
             try:
                 results = parse_shopify_rest(url)
-                log.debug("%s: Shopify .js hit for %s", self.name, url)
+                log.debug("%s: Shopify product hit for %s", self.name, url)
                 return results, None
             except Exception as e:
-                log.debug("%s: Shopify .js failed for %s (%s); trying JSON-LD", self.name, url, e)
+                log.debug("%s: Shopify product lookup failed for %s (%s); trying JSON-LD", self.name, url, e)
         try:
             results = parse_json_ld(url, html)
             log.debug("%s: JSON-LD hit for %s", self.name, url)
@@ -180,8 +178,8 @@ class GenericUrlTool(SearchTool):
 class ShopifyHandleTool(SearchTool):
     """
     Shopify stores where the product handle == SKU (lowercased).
-    Tries /products/{handle}.js first; falls back to ``fallback`` (e.g. a
-    ShopifyStorefrontTool) when the handle lookup misses.
+    Looks up /products/{handle} first (``parse_shopify_rest``: Storefront API, then .js);
+    falls back to ``fallback`` (e.g. a ShopifyStorefrontTool) when the handle lookup misses.
     Example: WCP  →  /products/wcp-1838
     """
 
@@ -194,11 +192,11 @@ class ShopifyHandleTool(SearchTool):
             variants = parse_shopify_rest(f"{self.base}/products/{sku.lower()}", variant_urls=False)
             match = next((v for v in variants if v["sku"].upper() == sku.upper()), None)
             if match:
-                log.debug("%s: .js handle hit for %s", self.name, sku)
+                log.debug("%s: handle hit for %s", self.name, sku)
                 return match, None
-            log.debug("%s: .js handle has no exact SKU match for %s", self.name, sku)
+            log.debug("%s: handle has no exact SKU match for %s", self.name, sku)
         except Exception as e:
-            log.debug("%s: .js handle lookup failed for %s (%s)", self.name, sku, e)
+            log.debug("%s: handle lookup failed for %s (%s)", self.name, sku, e)
 
         if self._fallback:
             log.debug("%s: falling back to %s", self.name, self._fallback.name)
@@ -208,7 +206,7 @@ class ShopifyHandleTool(SearchTool):
     def search_url(self, url):
         try:
             results = parse_shopify_rest(url)
-            log.debug("%s: .js hit for %s", self.name, url)
+            log.debug("%s: product hit for %s", self.name, url)
             return results, None
         except Exception as e:
             return None, str(e)
@@ -218,7 +216,8 @@ class ShopifyStorefrontTool(SearchTool):
     """
     Shopify stores queried through the unauthenticated Storefront GraphQL API.
     SKU lookups use full-text ``search`` and require an exact SKU match on a
-    variant (never the first hit). URL lookups use the product's .js endpoint.
+    variant (never the first hit). URL lookups use ``parse_shopify_rest`` (Storefront
+    ``product(handle:)``, then the product's .js endpoint).
     Any API failure or miss is delegated to ``fallback`` when provided.
     Example: AndyMark, ThriftyBot
     """
@@ -256,23 +255,10 @@ class ShopifyStorefrontTool(SearchTool):
         self.base = store_base_url
         self._fallback = fallback
         self._url_map = url_map
-        self._endpoint = f"{store_base_url}/api/{api_version}/graphql.json"
+        self._api_version = api_version
 
     def _graphql(self, query: str, variables: dict) -> dict:
-        r = requests.post(
-            self._endpoint,
-            json={"query": query, "variables": variables},
-            headers={**HEADERS, "Content-Type": "application/json"},
-            timeout=10,
-            allow_redirects=False,
-            stream=True,
-        )
-        r.raise_for_status()
-        read_capped(r, MAX_BODY_BYTES)
-        body = r.json()
-        if body.get("errors"):
-            raise ValueError(f"GraphQL errors: {body['errors']}")
-        return body["data"]
+        return storefront_graphql(self.base, query, variables, self._api_version)
 
     @staticmethod
     def _find_variant(nodes, sku):
@@ -346,10 +332,10 @@ class ShopifyStorefrontTool(SearchTool):
     def search_url(self, url):
         try:
             results = parse_shopify_rest(url)
-            log.debug("%s: .js hit for %s", self.name, url)
+            log.debug("%s: product hit for %s", self.name, url)
             return results, None
         except Exception as e:
-            log.debug("%s: .js failed for %s (%s)", self.name, url, e)
+            log.debug("%s: product lookup failed for %s (%s)", self.name, url, e)
             if self._fallback:
                 log.debug("%s: falling back to %s", self.name, self._fallback.name)
                 return self._fallback.search_url(url)
