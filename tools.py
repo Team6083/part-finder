@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 from cache import ResultCache, UrlMap
 from parsers import (
     HEADERS, MAX_BODY_BYTES, FetchError, _check_url, NoProductError, _fetch, read_capped, safe_get, parse_shopify_rest, parse_json_ld,
-    format_price, variant_name,
+    format_price, variant_name, variant_id,
 )
 
 log = logging.getLogger(__name__)
@@ -75,9 +75,12 @@ class SearchTool(ABC):
 
 
 def normalize_url(url: str) -> str:
-    """Cache key for a URL: scheme, lowercase host and path only (no userinfo, query or fragment)."""
+    """Cache key for a URL: scheme, lowercase host and path, plus a numeric Shopify
+    ``variant`` id if present (no userinfo, other query parameters or fragment)."""
     p = urlparse(url)
-    return urlunparse((p.scheme.lower(), p.netloc.rpartition("@")[2].lower(), p.path, "", "", ""))
+    vid = variant_id(url)
+    return urlunparse((p.scheme.lower(), p.netloc.rpartition("@")[2].lower(), p.path, "",
+                       f"variant={vid}" if vid else "", ""))
 
 
 def is_miss(error: str | None) -> bool:

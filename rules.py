@@ -84,6 +84,9 @@ def build_rules(
              sku(r"^ttb-\d+"),             domain("thethriftybot.com")),
         Rule(w(gobilda),
              sku(r"^\d{4}-\d{4}-\d{4}$"), domain("gobilda.com")),
+        # Swerve Drive Specialties (Shopify): products have no SKUs, so URL lookups only.
+        Rule(w(ShopifyHandleTool("https://www.swervedrivespecialties.com")),
+             domain("swervedrivespecialties.com")),
         # UPC-A / EAN-13 / GTIN-14 barcodes. Only the BigCommerce stores expose a UPC to search by;
         # goBILDA first since REV's search is much slower.
         # A miss is remembered for UPC_MISS_TTL: an unknown barcode costs a full search of both stores.

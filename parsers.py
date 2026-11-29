@@ -2,7 +2,7 @@ import json
 import requests
 from decimal import Decimal, InvalidOperation
 from bs4 import BeautifulSoup
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, parse_qs
 from urllib3.util import parse_url
 
 HEADERS = {
@@ -115,11 +115,18 @@ def variant_name(title: str, variant_title: str) -> str:
     return f"{title} – {variant_title}"
 
 
+def variant_id(url) -> str | None:
+    """The numeric ``?variant=`` id of a Shopify product URL, or None."""
+    values = parse_qs(urlparse(url).query).get("variant", [])
+    return values[0] if values and values[0].isdigit() else None
+
+
 def parse_shopify_rest(url) -> list[dict]:
-    """Fetch all variants of a Shopify product via the public /products/{handle}.js endpoint.
+    """Fetch the variants of a Shopify product via the public /products/{handle}.js endpoint.
 
     Unlike the .json endpoint, .js includes per-variant ``available``; its prices are
-    integer cents and the response root is the product itself.
+    integer cents and the response root is the product itself. A ``?variant=<id>`` URL
+    returns only that variant (all of them if the id isn't on the product).
     """
     parsed = urlparse(url)
     clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
@@ -131,6 +138,13 @@ def parse_shopify_rest(url) -> list[dict]:
     variants = product.get("variants", [])
     if not variants:
         raise NoProductError("No variants found")
+    # With several variants, each result links to its own ?variant= URL (SDS has no SKUs,
+    # so the URL is the only thing telling them apart).
+    multi = len(variants) > 1
+    wanted = variant_id(url)
+    if wanted:
+        picked = [v for v in variants if str(v.get("id")) == wanted]
+        variants = picked or variants
     title = product.get("title", "")
     results = []
     for v in variants:
@@ -142,7 +156,7 @@ def parse_shopify_rest(url) -> list[dict]:
             "in_stock":     available,
             "stock_status": "in_stock" if available else "out_of_stock",
             "source":       "shopify_rest",
-            "url":          url,
+            "url":          f"{clean}?variant={v['id']}" if multi and v.get("id") else url,
         })
     return results
 

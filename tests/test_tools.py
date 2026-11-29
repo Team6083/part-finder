@@ -59,6 +59,43 @@ class ShopifyRestTest(unittest.TestCase):
         self.assertEqual(out[0]["stock_status"], "out_of_stock")
 
 
+class ShopifyVariantUrlTest(unittest.TestCase):
+    PRODUCT = {"title": "MK5n", "variants": [
+        {"id": 11, "sku": "", "title": "Kraken", "price": 39500, "available": True},
+        {"id": 22, "sku": "", "title": "NEO", "price": 40000, "available": False},
+    ]}
+
+    @mock.patch("parsers._fetch")
+    def test_variant_param_selects_one(self, fetch):
+        fetch.return_value.json.return_value = self.PRODUCT
+        out = parse_shopify_rest("https://s.com/products/mk5n?variant=22")
+        fetch.assert_called_once_with("https://s.com/products/mk5n.js")
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["name"], "MK5n – NEO")
+        self.assertEqual(out[0]["price"], "400.00")
+        self.assertEqual(out[0]["url"], "https://s.com/products/mk5n?variant=22")
+
+    @mock.patch("parsers._fetch")
+    def test_unknown_variant_returns_all(self, fetch):
+        fetch.return_value.json.return_value = self.PRODUCT
+        out = parse_shopify_rest("https://s.com/products/mk5n?variant=99")
+        self.assertEqual(len(out), 2)
+
+    @mock.patch("parsers._fetch")
+    def test_each_variant_gets_its_own_url(self, fetch):
+        fetch.return_value.json.return_value = self.PRODUCT
+        out = parse_shopify_rest("https://s.com/products/mk5n")
+        self.assertEqual([r["url"] for r in out], [
+            "https://s.com/products/mk5n?variant=11", "https://s.com/products/mk5n?variant=22"])
+
+    def test_sds_routing(self):
+        rules = build_rules(MemoryCache())
+        fn, q = resolve("https://www.swervedrivespecialties.com/products/mk5n-swerve-module?variant=1",
+                        rules, allow_generic=False)
+        self.assertIn("swervedrivespecialties.com", fn.__self__.name)
+        self.assertTrue(q.endswith("?variant=1"))
+
+
 class CatalogRetryTest(unittest.TestCase):
     def setUp(self):
         self.tool = ShopifyCatalogTool("https://s.com")

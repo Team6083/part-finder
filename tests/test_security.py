@@ -91,7 +91,8 @@ class RoutingTest(unittest.TestCase):
 
     def test_allowed_hosts_from_rules(self):
         self.assertEqual(allowed_hosts(self.rules), {
-            "wcproducts.com", "andymark.com", "revrobotics.com", "thethriftybot.com", "gobilda.com"})
+            "wcproducts.com", "andymark.com", "revrobotics.com", "thethriftybot.com", "gobilda.com",
+            "swervedrivespecialties.com"})
 
 
 class FetchTest(HostPolicyMixin, unittest.TestCase):
@@ -292,6 +293,20 @@ class UrlCacheKeyTest(unittest.TestCase):
         self.assertEqual(res, [{"url": "https://a.com/p"}])
         self.assertNotIn("evil", str(cache._store))
         self.assertNotIn("pass", str(cache._store))
+
+    def test_shopify_variant_id_is_kept(self):
+        self.assertEqual(normalize_url("https://a.com/p?ref=x&variant=123#f"),
+                         "https://a.com/p?variant=123")
+        self.assertEqual(normalize_url("https://a.com/p?variant=evil"), "https://a.com/p")
+        cache = MemoryCache()
+        inner = mock.Mock()
+        inner.name = "inner"
+        inner.search_url.side_effect = lambda u: ([{"url": u}], None)
+        tool = CachedTool(inner, cache)
+        tool.search_url("https://a.com/p?variant=1")
+        tool.search_url("https://a.com/p?variant=2")
+        tool.search_url("https://a.com/p?variant=1&ref=x")
+        self.assertEqual(inner.search_url.call_count, 2)
 
 
 class BodyCapAndRedirectTest(HostPolicyMixin, unittest.TestCase):
