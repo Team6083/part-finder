@@ -191,7 +191,7 @@ class ShopifyHandleTool(SearchTool):
 
     def search(self, sku):
         try:
-            variants = parse_shopify_rest(f"{self.base}/products/{sku.lower()}")
+            variants = parse_shopify_rest(f"{self.base}/products/{sku.lower()}", variant_urls=False)
             match = next((v for v in variants if v["sku"].upper() == sku.upper()), None)
             if match:
                 log.debug("%s: .js handle hit for %s", self.name, sku)
@@ -316,7 +316,7 @@ class ShopifyStorefrontTool(SearchTool):
 
     def _from_mapped_url(self, sku):
         def fetch_match(url):
-            return next((v for v in parse_shopify_rest(url)
+            return next((v for v in parse_shopify_rest(url, variant_urls=False)
                          if v["sku"].upper() == sku.upper()), None)
         match = mapped_lookup(self._url_map, self.base, sku, fetch_match, self.name)
         # Same source as a fresh search, so output doesn't change when the result cache expires.

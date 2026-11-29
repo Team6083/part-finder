@@ -298,6 +298,8 @@ class UrlCacheKeyTest(unittest.TestCase):
         self.assertEqual(normalize_url("https://a.com/p?ref=x&variant=123#f"),
                          "https://a.com/p?variant=123")
         self.assertEqual(normalize_url("https://a.com/p?variant=evil"), "https://a.com/p")
+        self.assertEqual(normalize_url("https://a.com/p?variant=%C2%B2"), "https://a.com/p")
+        self.assertEqual(normalize_url("https://a.com/p?variant=\u0661\u0662"), "https://a.com/p")
         cache = MemoryCache()
         inner = mock.Mock()
         inner.name = "inner"

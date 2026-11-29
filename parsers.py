@@ -118,15 +118,20 @@ def variant_name(title: str, variant_title: str) -> str:
 def variant_id(url) -> str | None:
     """The numeric ``?variant=`` id of a Shopify product URL, or None."""
     values = parse_qs(urlparse(url).query).get("variant", [])
-    return values[0] if values and values[0].isdigit() else None
+    v = values[0] if values else ""
+    # isascii(): str.isdigit() also accepts digits like "²" or "١٢".
+    return v if v.isascii() and v.isdigit() else None
 
 
-def parse_shopify_rest(url) -> list[dict]:
+def parse_shopify_rest(url, variant_urls: bool = True) -> list[dict]:
     """Fetch the variants of a Shopify product via the public /products/{handle}.js endpoint.
 
     Unlike the .json endpoint, .js includes per-variant ``available``; its prices are
     integer cents and the response root is the product itself. A ``?variant=<id>`` URL
     returns only that variant (all of them if the id isn't on the product).
+
+    ``variant_urls=False`` keeps ``url`` as given for every variant; SKU lookups use it so
+    their url matches a fresh Storefront search's ``/products/{handle}``.
     """
     parsed = urlparse(url)
     clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
@@ -140,7 +145,7 @@ def parse_shopify_rest(url) -> list[dict]:
         raise NoProductError("No variants found")
     # With several variants, each result links to its own ?variant= URL (SDS has no SKUs,
     # so the URL is the only thing telling them apart).
-    multi = len(variants) > 1
+    multi = variant_urls and len(variants) > 1
     wanted = variant_id(url)
     if wanted:
         picked = [v for v in variants if str(v.get("id")) == wanted]

@@ -13,7 +13,7 @@ from cache import MemoryCache, FileCache, UrlMap
 from rules import build_rules, resolve
 from parsers import FetchError, format_cents, parse_shopify_rest
 from tools import (
-    CachedTool, ShopifyCatalogTool, ShopifyStorefrontTool, BigCommerceSearchTool,
+    CachedTool, ShopifyCatalogTool, ShopifyStorefrontTool, ShopifyHandleTool, BigCommerceSearchTool,
     UpcTool, normalize_upc, same_upc,
 )
 
@@ -87,6 +87,27 @@ class ShopifyVariantUrlTest(unittest.TestCase):
         out = parse_shopify_rest("https://s.com/products/mk5n")
         self.assertEqual([r["url"] for r in out], [
             "https://s.com/products/mk5n?variant=11", "https://s.com/products/mk5n?variant=22"])
+
+    @mock.patch("parsers._fetch")
+    def test_sku_lookups_keep_product_url(self, fetch):
+        product = {"title": "Gear", "variants": [
+            {"id": 1, "sku": "WCP-1", "title": "A", "price": 100, "available": True},
+            {"id": 2, "sku": "WCP-2", "title": "B", "price": 200, "available": True}]}
+        fetch.return_value.json.return_value = product
+        r, _ = ShopifyHandleTool("https://s.com").search("WCP-2")
+        self.assertEqual(r["url"], "https://s.com/products/wcp-2")
+
+    @mock.patch("parsers._fetch")
+    @mock.patch("tools.requests.post")
+    def test_mapped_sku_url_matches_fresh_search(self, post, fetch):
+        url_map = UrlMap(MemoryCache(), None)
+        url_map.set("https://s.com", "AM-2", "https://s.com/products/gear")
+        fetch.return_value.json.return_value = {"title": "Gear", "variants": [
+            {"id": 1, "sku": "am-1", "title": "A", "price": 100, "available": True},
+            {"id": 2, "sku": "am-2", "title": "B", "price": 200, "available": True}]}
+        r, _ = ShopifyStorefrontTool("https://s.com", url_map=url_map).search("AM-2")
+        post.assert_not_called()
+        self.assertEqual(r["url"], "https://s.com/products/gear")
 
     def test_sds_routing(self):
         rules = build_rules(MemoryCache())
