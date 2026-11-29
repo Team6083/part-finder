@@ -1138,9 +1138,17 @@ class StorefrontProductTest(unittest.TestCase):
         self.assertEqual([(r["sku"], r["price"]) for r in out], [("14-806777", "93.49")])
         self.assertTrue(post.call_args.args[0].startswith("https://store.ctr-electronics.com/api/"))
 
-    def test_ctre_resold_wcp_sku_stays_on_wcp(self):
-        fn, _ = resolve("WCP-1838", build_rules(MemoryCache()), allow_generic=False)
-        self.assertIn("wcproducts.com", fn.__self__.name)
+    @mock.patch("parsers.requests.post")
+    def test_ctre_sku_end_to_end(self, post):
+        post.return_value = _resp(200, {"data": {"search": {"nodes": [
+            _node("pneumatic-control-module", ["14-806777"])]}}})
+        fn, q = resolve("14-806777", build_rules(MemoryCache()), allow_generic=False)
+        r, err = fn(q)
+        self.assertIsNone(err)
+        self.assertEqual((r["sku"], r["url"]),
+                         ("14-806777", "https://store.ctr-electronics.com/products/pneumatic-control-module"))
+        self.assertTrue(post.call_args.args[0].startswith("https://store.ctr-electronics.com/api/"))
+
 
 if __name__ == "__main__":
     unittest.main()

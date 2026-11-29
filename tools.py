@@ -219,7 +219,7 @@ class ShopifyStorefrontTool(SearchTool):
     variant (never the first hit). URL lookups use ``parse_shopify_rest`` (Storefront
     ``product(handle:)``, then the product's .js endpoint).
     Any API failure or miss is delegated to ``fallback`` when provided.
-    Example: AndyMark, ThriftyBot
+    Example: AndyMark, ThriftyBot, CTRE
     """
 
     SEARCH_QUERY = """
@@ -347,7 +347,7 @@ class ShopifyCatalogTool(SearchTool):
     Shopify stores where handle != SKU.
     Paginates /products.json once to build a full SKU→result catalog,
     then serves queries directly from memory.
-    Example: AndyMark, ThriftyBot
+    Example: AndyMark, ThriftyBot, CTRE
     """
 
     def __init__(self, store_base_url: str):

@@ -76,6 +76,8 @@ class RoutingTest(unittest.TestCase):
         self.assertIn("thethriftybot.com", self.tool_for("https://www.thethriftybot.com/products/y"))
         self.assertIn("ctr-electronics.com",
                       self.tool_for("https://store.ctr-electronics.com/products/pneumatic-control-module"))
+        # CTRE resells WCP parts: a CTRE URL for one is priced by CTRE, not WCP.
+        self.assertIn("ctr-electronics.com", self.tool_for("https://store.ctr-electronics.com/products/wcp-1838"))
 
     def test_skus_route(self):
         self.assertIn("wcproducts.com", self.tool_for("WCP-1838"))
