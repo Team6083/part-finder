@@ -35,6 +35,7 @@ SKUS = {
     "am-0255_15T":    ("AndyMark",  True),
     "am-14U5_NGB":    ("AndyMark",  True),
     "am-3645":        ("AndyMark",  True),
+    "fc-blowdup":     ("FIRST Choice", False),
     "TTB-0001":       ("ThriftyBot", True),
     "14-806777":      ("CTRE",      True),
     # REV, single products: the page is /<sku>/, fetched directly, nothing to map

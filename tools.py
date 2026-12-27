@@ -17,7 +17,7 @@ import netguard
 import throttle
 from parsers import (
     HEADERS, MAX_BODY_BYTES, FetchError, _check_url, NoProductError, _fetch, read_capped, parse_shopify_rest, parse_json_ld,
-    format_price, variant_name, variant_id, storefront_graphql, STOREFRONT_API_VERSION,
+    format_price, variant_name, variant_id, storefront_graphql, STOREFRONT_API_VERSION, parse_first_choice,
 )
 from store import MemoryStore
 
@@ -285,6 +285,27 @@ class GenericUrlTool(SearchTool):
             results = parse_json_ld(url, html)
             log.debug("%s: JSON-LD hit for %s", self.name, url)
             return results, None
+        except Exception as e:
+            return None, describe(e)
+
+
+class FirstChoiceTool(SearchTool):
+    """FIRST Choice by AndyMark publishes credits and availability in the page HTML."""
+
+    base = "https://firstchoicebyandymark.com"
+
+    def search(self, sku):
+        results, error = self.search_url(f"{self.base}/{sku.lower()}")
+        if error:
+            return None, error
+        if results[0]["sku"].upper() != sku.upper():
+            return None, f"SKU {sku} not found on {self.base}"
+        log.debug("%s: direct page hit for %s", self.name, sku)
+        return results[0], None
+
+    def search_url(self, url):
+        try:
+            return parse_first_choice(url, _fetch(url).text), None
         except Exception as e:
             return None, describe(e)
 

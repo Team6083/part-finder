@@ -6,7 +6,7 @@ from store import Store
 from tools import (
     SearchTool, CachedTool, GenericUrlTool, Pruner,
     ShopifyHandleTool, ShopifyStorefrontTool, ShopifyCatalogTool,
-    BigCommerceSearchTool, UpcTool,
+    BigCommerceSearchTool, FirstChoiceTool, UpcTool,
 )
 
 log = logging.getLogger(__name__)
@@ -87,6 +87,8 @@ def build_rules(
              sku(r"^wcp-\d+$"),            domain("wcproducts.com", "www.wcproducts.com")),
         Rule(w(storefront("https://www.andymark.com")),
              sku(r"^am-\d+"),              domain("www.andymark.com", "andymark.com")),
+        Rule(w(FirstChoiceTool()),
+             sku(r"^fc-[a-z0-9][a-z0-9_.-]*$"), domain("firstchoicebyandymark.com")),
         Rule(w(rev),
              sku(r"^rev-\d+-\d+"),         domain("www.revrobotics.com", "revrobotics.com")),
         Rule(w(storefront("https://www.thethriftybot.com")),

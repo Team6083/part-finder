@@ -2,7 +2,8 @@ openapi: 3.1.0
 info:
   title: Part Finder
   summary: Robotics parts price and stock lookup.
-  description: 'Looks up a part by SKU, UPC/EAN barcode or product URL at the supported stores.
+  description: 'Looks up a part by SKU, UPC/EAN barcode or product URL at the supported stores. The FIRST
+    Choice /everything URL returns one item per listed product.
 
 
     Errors always use `{"error": {"code", "message", "details"}}`. The unversioned `/lookup` paths are
@@ -346,7 +347,8 @@ components:
         price:
           type: string
           title: Price
-          description: Decimal string, e.g. `9.99`.
+          description: Decimal string, e.g. `9.99`. For source `first_choice`, the unit is FIRST Choice
+            Credits.
           default: ''
         inStock:
           anyOf:
