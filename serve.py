@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 import socket
+import sys
+from typing import NoReturn
 
 import uvicorn
 
@@ -142,3 +145,13 @@ def run(settings: Settings) -> int:
         return 1
     log.info("stopped")
     return code
+
+
+def run_and_exit(settings: Settings) -> NoReturn:
+    """`run`, then end the process at once. Lookups run in threads, which cannot be cancelled: a
+    normal exit would wait for the ones that outlived SHUTDOWN_TIMEOUT."""
+    code = run(settings)
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)

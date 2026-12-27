@@ -115,7 +115,7 @@ def run_serve():
     except config.ConfigError as e:
         config.exit_with(e)
     import serve
-    sys.exit(serve.run(settings))
+    serve.run_and_exit(settings)
 
 
 def main():
