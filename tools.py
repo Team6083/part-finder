@@ -24,37 +24,37 @@ from store import MemoryStore
 log = logging.getLogger(__name__)
 
 
-def mapped_lookup(url_map: UrlMap | None, base: str, sku: str, fetch_match, name: str):
+def mapped_lookup(url_map: UrlMap | None, base: str, sku: str, fetch_match, name: str, on_drop=None):
     """Serve a SKU from its mapped product URL, skipping the search step.
 
     ``fetch_match(url)`` returns the matching variant dict or None (page loads but has
     no such SKU). The entry is dropped only when the product is really gone: a
     404/410, a page with no product data, or a page without the SKU. Timeouts,
-    429s and 5xx keep it, since those say nothing about the mapping. Returns the
-    variant, or None to search.
+    429s and 5xx keep it, since those say nothing about the mapping. ``on_drop()`` is
+    called after an entry is dropped.
+
+    Returns (variant, None), or (None, failure) to search. ``failure`` is the error of a page
+    that could not be read: if the search finds nothing either, that is the answer, not "not found".
     """
     url = url_map.get(base, sku) if url_map else None
     if not url:
-        return None
+        return None, None
     try:
         match = fetch_match(url)
-    except requests.HTTPError as e:
-        status = getattr(e.response, "status_code", None)
-        if status not in (404, 410):
-            log.debug("%s: mapped URL %s transient failure for %s (%s); keeping entry", name, url, sku, e)
-            return None
-    except NoProductError:
-        pass
     except Exception as e:
-        log.debug("%s: mapped URL %s transient failure for %s (%s); keeping entry", name, url, sku, e)
-        return None
+        failure = describe(e)
+        if failure.kind != "not_found":
+            log.debug("%s: mapped URL %s transient failure for %s (%s); keeping entry", name, url, sku, e)
+            return None, failure
     else:
         if match:
             log.debug("%s: URL map hit for %s -> %s", name, sku, url)
-            return match
+            return match, None
     log.debug("%s: dropping stale URL map entry for %s", name, sku)
     url_map.delete(base, sku)
-    return None
+    if on_drop:
+        on_drop()
+    return None, None
 
 
 class SearchTool(ABC):
@@ -428,12 +428,14 @@ class ShopifyStorefrontTool(SearchTool):
         def fetch_match(url):
             return next((v for v in parse_shopify_rest(url, variant_urls=False)
                          if v["sku"].upper() == sku.upper()), None)
-        match = mapped_lookup(self._url_map, self.base, sku, fetch_match, self.name)
+        # The catalog that listed a dropped URL is out of date: it must not vouch for the SKU's absence.
+        match, failure = mapped_lookup(self._url_map, self.base, sku, fetch_match, self.name,
+                                       on_drop=self._fallback.invalidate if self._fallback else None)
         # Same source as a fresh search, so output doesn't change when the result cache expires.
-        return {**match, "source": "shopify_storefront"} if match else None
+        return ({**match, "source": "shopify_storefront"} if match else None), failure
 
     def search(self, sku):
-        mapped = self._from_mapped_url(sku)
+        mapped, failure = self._from_mapped_url(sku)
         if mapped:
             return mapped, None
         try:
@@ -450,8 +452,10 @@ class ShopifyStorefrontTool(SearchTool):
             return None, describe(e)
         if self._fallback:
             log.debug("%s: falling back to %s", self.name, self._fallback.name)
-            return self._fallback.search(sku)
-        return None, reason
+            result, reason = self._fallback.search(sku)
+            if result or error_kind(reason) != "not_found":
+                return result, reason
+        return None, failure or reason
 
     def search_url(self, url):
         try:
@@ -473,6 +477,9 @@ class ShopifyCatalogTool:
     arrives (SKU -> URL, and the price and stock seen), together with the cursor, so an
     interrupted crawl continues where it stopped, even after a restart. A finished list answers
     for INDEX_TTL before a SKU missing from it causes another crawl.
+
+    What this process crawled is also kept in memory, so lookups work when the store cannot be
+    written. The crawl state then stays in memory too: saved, it would claim SKUs that are not there.
     """
 
     PAGE_QUERY = """
@@ -506,6 +513,10 @@ class ShopifyCatalogTool:
         self._index_ttl = self.INDEX_TTL if url_ttl is None else min(self.INDEX_TTL, url_ttl)
         self._api_version = api_version
         self._lock = threading.Lock()
+        self._recent: dict[str, tuple[dict, float]] = {}  # SKU -> (result, fetched_at)
+        self._recent_saved = True   # everything in _recent is in the store
+        self._state: dict = {}      # last known crawl state
+        self._state_saved = True
 
     @property
     def name(self) -> str:
@@ -517,6 +528,30 @@ class ShopifyCatalogTool:
 
     def _graphql(self, query, variables):
         return storefront_graphql(self.base, query, variables, self._api_version)
+
+    def _get_state(self) -> dict:
+        if self._state_saved:  # otherwise memory is newer
+            try:
+                self._state = self._store.get_state(self._state_key) or {}
+            except Exception as e:
+                log.warning("%s: cannot read the crawl state (%s); using the last known", self.name, e)
+        return self._state
+
+    def _put_state(self, state: dict) -> None:
+        self._state, self._state_saved = state, False
+        if not self._recent_saved:
+            return
+        try:
+            self._store.put_state(self._state_key, state)
+            self._state_saved = True
+        except Exception as e:
+            log.warning("%s: cannot save the crawl state (%s); keeping it in memory", self.name, e)
+
+    def invalidate(self) -> None:
+        """The list turned out to be out of date: crawl again before the next "not found"."""
+        state = self._get_state()
+        if state.get("completed_at"):
+            self._put_state({k: v for k, v in state.items() if k != "completed_at"})
 
     def _save(self, products) -> int:
         found = {}
@@ -533,8 +568,14 @@ class ShopifyCatalogTool:
                 if more is None:  # removed while we were listing
                     break
                 variants = more["variants"]
-        self._store.put_products(self.base, found)
-        self._store.put_urls(self.base, {sku: r["url"] for sku, r in found.items()})
+        now = time.time()
+        self._recent.update({sku: (r, now) for sku, r in found.items()})
+        try:
+            self._store.put_products(self.base, found, now)
+            self._store.put_urls(self.base, {sku: r["url"] for sku, r in found.items()})
+        except Exception as e:
+            self._recent_saved = False
+            log.warning("%s: cannot save a catalog page (%s); keeping it in memory", self.name, e)
         return len(found)
 
     def _crawl(self, state):
@@ -544,6 +585,7 @@ class ShopifyCatalogTool:
             log.info("%s: resuming the catalog crawl", self.name)
         else:
             cursor = None
+            self._recent, self._recent_saved = {}, True
         try:
             for _ in range(self.MAX_PAGES):
                 page = self._graphql(self.PAGE_QUERY, {"after": cursor})["products"]
@@ -552,17 +594,17 @@ class ShopifyCatalogTool:
                 if not page["pageInfo"]["hasNextPage"]:
                     break
                 cursor = page["pageInfo"]["endCursor"]
-                self._store.put_state(self._state_key, {**state, "cursor": cursor, "progress_at": time.time()})
+                self._put_state({**state, "cursor": cursor, "progress_at": time.time()})
             else:
                 raise RuntimeError(f"catalog has more than {self.MAX_PAGES} pages")
         except Exception:
             failures = state.get("failures", 0) + 1
             wait = min(self.COOLDOWN * 2 ** min(failures - 1, 10), self.MAX_COOLDOWN)
-            self._store.put_state(self._state_key, {
+            self._put_state({
                 **state, "cursor": cursor, "progress_at": time.time(),
                 "failures": failures, "retry_at": time.time() + wait})
             raise
-        self._store.put_state(self._state_key, {"completed_at": time.time()})
+        self._put_state({"completed_at": time.time()})
         log.info("%s: catalog crawl finished", self.name)
 
     def _ensure(self):
@@ -570,12 +612,12 @@ class ShopifyCatalogTool:
         def complete(state):
             return time.time() - state.get("completed_at", 0) <= self._index_ttl
 
-        if complete(self._store.get_state(self._state_key) or {}):
+        if complete(self._get_state()):
             return
         if not self._lock.acquire(blocking=False):
             raise CatalogUnavailable("catalog crawl in progress")
         try:
-            state = self._store.get_state(self._state_key) or {}
+            state = self._get_state()
             if complete(state):
                 return
             if time.time() < state.get("retry_at", 0):
@@ -589,17 +631,19 @@ class ShopifyCatalogTool:
         started = time.time()
         try:
             self._ensure()
-            url = self._store.get_url(self.base, sku.upper())
-            if url is None or (self._url_ttl is not None and started - url.fetched_at > self._url_ttl):
-                return None, ErrorText(f"SKU {sku} not found in catalog of {self.base}", "not_found")
-            known = self._store.get_products(self.base, [sku.upper()]).get(sku.upper())
-            if known and known.fetched_at >= started:
-                result = known.data
-            else:
-                result = next((v for v in parse_shopify_rest(url.data, variant_urls=False)
+            result, fetched_at = self._recent.get(sku.upper(), (None, 0))
+            if fetched_at < started:
+                if result:
+                    url = result["url"]
+                else:
+                    record = self._store.get_url(self.base, sku.upper())
+                    if record is None or (self._url_ttl is not None and started - record.fetched_at > self._url_ttl):
+                        return None, ErrorText(f"SKU {sku} not found in catalog of {self.base}", "not_found")
+                    url = record.data
+                result = next((v for v in parse_shopify_rest(url, variant_urls=False)
                                if v["sku"].upper() == sku.upper()), None)
                 if result is None:
-                    return None, ErrorText(f"SKU {sku} not found on {url.data}", "not_found")
+                    return None, ErrorText(f"SKU {sku} not found on {url}", "not_found")
                 result = {**result, "source": "shopify_storefront"}
         except Exception as e:
             return None, describe(e)
@@ -856,7 +900,9 @@ class BigCommerceSearchTool(SearchTool):
         ``product_match(url)`` returns the matching variant on a product page or None.
         ``kind`` ("SKU" / "UPC") names the query in error messages; ``map_key`` keys the URL map entry.
         """
-        mapped = mapped_lookup(self._url_map, self.base, map_key, product_match, self.name)
+        # ``failure``: the error of a page that could not be read. It might have been the match, so
+        # if nothing else matches, that is the answer rather than "not found".
+        mapped, failure = mapped_lookup(self._url_map, self.base, map_key, product_match, self.name)
         if mapped:
             return mapped, None
 
@@ -868,6 +914,8 @@ class BigCommerceSearchTool(SearchTool):
                     return match, None
             except Exception as e:
                 log.debug("%s: no direct page for %s (%s); searching", self.name, query, e)
+                if error_kind(describe(e)) != "not_found":
+                    failure = describe(e)
 
         try:
             check_deadline(deadline)
@@ -878,14 +926,13 @@ class BigCommerceSearchTool(SearchTool):
         # goBILDA links the card itself; REV links the figure inside it.
         cards = BeautifulSoup(r.text, "html.parser").select("li.product a.card, li.product .card-figure a[href]")
         if not cards:
-            return None, f"{kind} {query} not found on {self.base}"
+            return None, failure or f"{kind} {query} not found on {self.base}"
 
         seen = []
         for card in cards:
             product_url = card["href"].split("?")[0]
             if product_url not in seen:
                 seen.append(product_url)
-        failure = None
         for product_url in seen[:self.MAX_SEARCH_CANDIDATES]:
             log.debug("%s: search page candidate %s", self.name, product_url)
             try:
@@ -893,7 +940,6 @@ class BigCommerceSearchTool(SearchTool):
             except UpcBudgetExceeded as e:
                 return None, describe(e)
             except Exception as e:
-                # A candidate that is gone is no match; one that could not be read might be the match.
                 if error_kind(describe(e)) != "not_found":
                     failure = describe(e)
                 continue
@@ -968,7 +1014,7 @@ class UpcTool(SearchTool):
             if result:
                 log.debug("%s: UPC %s found by %s", self.name, upc, store.name)
                 return result, None
-            if err and not is_miss(err):
+            if err and error_kind(err) != "not_found":
                 failures.append(f"{store.name}: {err}")
                 kinds.append(error_kind(err))
         if failures:

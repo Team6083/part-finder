@@ -1,4 +1,5 @@
 """What happens when a store rate limits us or is down: cooldowns, stale answers, the catalog crawl."""
+import sqlite3
 import tempfile
 import threading
 import time
@@ -77,6 +78,18 @@ class ThrottleTest(unittest.TestCase):
             self.t.send(lambda u: resp(), API)
             self.t.send(lambda u: resp(429), API)
             self.assertAlmostEqual(lane.until - now, 30)
+
+    def test_a_request_already_under_way_does_not_reset_the_backoff(self):
+        now = time.time()
+        lane = self.t._host("andymark.com").lanes["api"]
+        with mock.patch("throttle.time.time", side_effect=lambda: now):
+            for want in (30, 60, 120):
+                def slow_success(u):
+                    self.t.send(lambda u: resp(429), API)  # refused while this one is in flight
+                    return resp()
+                self.t.send(slow_success, API)
+                self.assertAlmostEqual(lane.until - now, want)
+                now = lane.until + 1
 
     def test_cooldown_survives_a_restart(self):
         self.t.send(lambda u: resp(429), API)
@@ -223,6 +236,49 @@ class CatalogTest(unittest.TestCase):
         self.assertIsNotNone(self.store.get_url(AM, "AM-1"))
         self.assertIsNotNone(self.store.get_url(AM, "AM-2"))
 
+    def test_unwritable_store_does_not_stop_lookups_or_repeat_crawls(self):
+        full = sqlite3.OperationalError("database or disk is full")
+        self.store.put_products = self.store.put_urls = self.store.put_state = mock.Mock(side_effect=full)
+        self.post.side_effect = [page(product("a", "AM-1"), cursor="c1"), page(product("b", "AM-2"))]
+        self.assertEqual(self.tool.search("AM-1")[0]["sku"], "AM-1")
+        self.assertEqual(error_kind(self.tool.search("AM-9")[1]), "not_found")
+        with mock.patch("tools.parse_shopify_rest", return_value=[{"sku": "AM-2", "price": "6.00"}]) as fetch:
+            self.assertEqual(self.tool.search("AM-2")[0]["price"], "6.00")  # by URL, for the current price
+        fetch.assert_called_once_with(f"{AM}/products/b", variant_urls=False)
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_unwritable_store_still_backs_off_after_a_failed_crawl(self):
+        self.store.put_state = mock.Mock(side_effect=sqlite3.OperationalError("disk is full"))
+        self.post.side_effect = [resp(503)]
+        for _ in range(3):
+            self.assertEqual(error_kind(self.tool.search("AM-1")[1]), "unavailable")
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_unsaved_pages_are_not_recorded_as_crawled(self):
+        # Only the page write fails. A saved "complete" would make a restart deny these SKUs.
+        self.store.put_products = mock.Mock(side_effect=sqlite3.OperationalError("disk is full"))
+        self.post.side_effect = [page(product("a", "AM-1"))]
+        self.tool.search("AM-1")
+        self.assertIsNone(self.store.get_state(f"catalog:{AM}"))
+
+    def test_unreadable_store_is_not_a_miss(self):
+        self.post.side_effect = [page(product("a", "AM-1"))]
+        self.tool.search("AM-1")
+        self.store.get_url = self.store.get_state = mock.Mock(side_effect=sqlite3.OperationalError("I/O error"))
+        self.assertEqual(error_kind(self.tool.search("AM-9")[1]), "unavailable")
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_moved_product_is_found_again(self):
+        """The search does not know the SKU, and its mapped page is gone since the last crawl."""
+        fn, q = resolve("am-1", build_rules(self.store))
+        self.post.side_effect = [search(), page(product("old", "AM-1"))]
+        self.assertEqual(fn(q)[0]["url"], f"{AM}/products/old")
+        self.store.delete_product(AM, "AM-1")
+        gone = resp(payload={"data": {"product": None}})
+        self.post.side_effect = [gone, search(), page(product("new", "AM-1"))]
+        with mock.patch("netguard.http_get", return_value=resp(404)):
+            self.assertEqual(fn(q)[0]["url"], f"{AM}/products/new")
+
     def test_concurrent_callers_fail_fast(self):
         started, release = threading.Event(), threading.Event()
 
@@ -303,3 +359,33 @@ class FalseMissTest(unittest.TestCase):
         with mock.patch("tools._fetch", side_effect=[listing, requests.Timeout("slow"), other]):
             fn, q = resolve("1000-0001-0001", build_rules())
             self.assertEqual(error_kind(fn(q)[1]), "timeout")
+
+    def check_stale(self, sku, base, mapped=None):
+        """An hour-old record; its page times out and the search lists nothing."""
+        store = MemoryStore()
+        store.put_products(base, {sku: {"sku": sku, "price": "1.00"}}, time.time() - 3600)
+        if mapped:
+            store.put_urls(base, {sku: mapped})
+        with mock.patch("tools._fetch", side_effect=[requests.Timeout("slow"), mock.Mock(text="<html></html>")]) as fetch:
+            fn, q = resolve(sku, build_rules(store, 600, None, max_stale=7 * 86400))
+            result, _ = fn(q)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual((result["price"], result["stale"]), ("1.00", True))
+        self.assertIn(sku, store.get_products(base, [sku]))
+        self.assertEqual(store.get_misses(base, [sku]), {})
+
+    def test_direct_page_failure(self):
+        self.check_stale("REV-11-2159", "https://www.revrobotics.com")
+
+    def test_mapped_page_failure(self):
+        self.check_stale("1000-0001-0001", "https://www.gobilda.com", "https://www.gobilda.com/a/")
+
+    def test_mapped_storefront_page_failure(self):
+        store = MemoryStore()
+        store.put_urls(AM, {"AM-1": f"{AM}/products/a"})
+        store.put_state(f"catalog:{AM}", {"completed_at": time.time()})
+        with mock.patch("netguard.http_post", side_effect=[resp(503), search()]), \
+                mock.patch("netguard.http_get", return_value=resp(503)), \
+                mock.patch.object(ShopifyCatalogTool, "search", return_value=(None, ErrorText("no", "not_found"))):
+            fn, q = resolve("am-1", build_rules(store))
+            self.assertEqual(error_kind(fn(q)[1]), "unavailable")

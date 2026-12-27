@@ -38,7 +38,9 @@ With `STORE_URL=sqlite:///data/part-finder.db`:
   A damaged file, or one from a different schema version, stops startup with a message saying so.
 - Records too old to be used are deleted about once an hour.
 
-If the database fails while running, lookups continue without it and a warning is logged.
+If the database fails while running, lookups continue without it and a warning is logged. A crawled catalog is
+then kept in memory only. If the database cannot be read either, a SKU that only the catalog knows may answer
+`upstream_unavailable` until it recovers.
 
 ## Renamed variables
 

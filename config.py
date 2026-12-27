@@ -147,6 +147,8 @@ def _check_old_names(env: Mapping[str, str], errors: list[str]) -> None:
 def load(env: Mapping[str, str]) -> Settings:
     """Parse settings from env. Raises ConfigError listing every invalid value."""
     errors: list[str] = []
+    if _get(env, "CACHE_FILE") is not None:  # not in RENAMED: too generic a name for `pipe` to refuse
+        errors.append("CACHE_FILE is no longer read; use STORE_URL instead, e.g. sqlite:///data/part-finder.db")
 
     def field(name, default, parse):
         raw = _get(env, name)

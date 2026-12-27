@@ -100,6 +100,7 @@ class Throttle:
             if start > now:
                 time.sleep(start - now)
             self._check(name, host, lane)  # a request ahead of us may have been refused meanwhile
+            sent = time.time()
             r = fn(url, **kwargs)
         finally:
             host.slots.release()
@@ -107,7 +108,9 @@ class Throttle:
             self._cool_down(name, host, lane, r.headers.get("Retry-After"))
         elif r.status_code < 400:
             with host.lock:
-                host.lanes[lane].strikes = 0
+                # A request that was already on its way when another got the 429 proves nothing.
+                if sent >= host.lanes[lane].until:
+                    host.lanes[lane].strikes = 0
         return r
 
     def _cool_down(self, name, host, lane, retry_after):

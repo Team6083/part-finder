@@ -74,6 +74,12 @@ class LoadTest(unittest.TestCase):
         for old, new in config.RENAMED.items():
             self.assertIn(f"{old} is no longer read; use {new}", text)
 
+    def test_cache_file_is_refused_by_serve_only(self):
+        with self.assertRaises(ConfigError) as ctx:
+            load({"CACHE_FILE": "/data/c.json"})
+        self.assertIn("use STORE_URL instead", str(ctx.exception))
+        config.load_pipe_upc_budget({"CACHE_FILE": "/data/c.json"})
+
     def test_kubernetes_service_variables_are_not_old_names(self):
         # Injected into every pod in the namespace of a Service named part-finder.
         env = {"PART_FINDER_SERVICE_HOST": "10.0.0.1", "PART_FINDER_SERVICE_PORT": "8080",

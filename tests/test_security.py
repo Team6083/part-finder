@@ -11,7 +11,7 @@ from store import MemoryStore
 from parsers import FetchError, _fetch, set_allowed_hosts
 from rules import UnsupportedInput, allowed_hosts, build_rules, resolve
 from server import create_app
-from tools import CachedTool, GenericUrlTool, ShopifyStorefrontTool, normalize_url, mapped_lookup
+from tools import CachedTool, GenericUrlTool, ShopifyStorefrontTool, error_kind, normalize_url, mapped_lookup
 from cache import UrlMap
 
 
@@ -313,7 +313,7 @@ class BodyCapAndRedirectTest(HostPolicyMixin, unittest.TestCase):
         um.set("https://s.com", "A-1", "https://s.com/products/a")
         out = mapped_lookup(um, "https://s.com", "A-1",
                             mock.Mock(side_effect=FetchError("redirect without Location")), "t")
-        self.assertIsNone(out)
+        self.assertEqual((out[0], error_kind(out[1])), (None, "unavailable"))
         self.assertEqual(um.get("https://s.com", "A-1"), "https://s.com/products/a")
 
     @mock.patch("netguard.http_post")
