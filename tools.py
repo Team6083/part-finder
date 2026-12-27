@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import logging
 import math
@@ -6,15 +8,18 @@ import threading
 import time
 import requests
 from abc import ABC, abstractmethod
+from concurrent.futures import Future
 from urllib.parse import urlparse, urlunparse
 from bs4 import BeautifulSoup
 
-from cache import ResultCache, UrlMap
+from cache import UrlMap
 import netguard
+import throttle
 from parsers import (
-    HEADERS, MAX_BODY_BYTES, FetchError, _check_url, NoProductError, _fetch, read_capped, safe_get, parse_shopify_rest, parse_json_ld,
+    HEADERS, MAX_BODY_BYTES, FetchError, _check_url, NoProductError, _fetch, read_capped, parse_shopify_rest, parse_json_ld,
     format_price, variant_name, variant_id, storefront_graphql, STOREFRONT_API_VERSION,
 )
+from store import MemoryStore
 
 log = logging.getLogger(__name__)
 
@@ -89,13 +94,17 @@ def is_miss(error: str | None) -> bool:
 
 class ErrorText(str):
     """A tool's error message that also says what kind of failure it was (``kind``:
-    "not_found", "timeout", "unavailable", or None when the exception type says nothing)."""
+    "not_found", "timeout" or "unavailable")."""
     kind: str | None = None
 
     def __new__(cls, text: str, kind: str | None = None):
         self = super().__new__(cls, text)
         self.kind = kind
         return self
+
+
+class CatalogUnavailable(RuntimeError):
+    """The catalog cannot be consulted right now, which says nothing about the SKU."""
 
 
 def describe(e: Exception) -> ErrorText:
@@ -106,10 +115,8 @@ def describe(e: Exception) -> ErrorText:
         kind = "not_found"
     elif isinstance(e, requests.HTTPError):
         kind = "not_found" if getattr(e.response, "status_code", None) in (404, 410) else "unavailable"
-    elif isinstance(e, (requests.RequestException, FetchError)):
+    else:  # includes GraphQL errors, whose text could otherwise be mistaken for a miss
         kind = "unavailable"
-    else:
-        kind = None
     return ErrorText(str(e), kind)
 
 
@@ -118,65 +125,141 @@ def error_kind(error: str | None) -> str:
     return getattr(error, "kind", None) or ("not_found" if is_miss(error) else "unavailable")
 
 
-class CachedTool(SearchTool):
-    """Decorator: wraps any SearchTool with a result cache and optional TTL.
+class _SingleFlight:
+    """Concurrent calls for one key share a single execution and its outcome."""
 
-    With ``miss_ttl``, a miss (``is_miss``) is also remembered for that many seconds, so
-    repeating an unknown query doesn't redo an expensive lookup. Upstream failures are
-    never cached.
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._running: dict[str, Future] = {}
+
+    def run(self, key, fn):
+        with self._lock:
+            future = self._running.get(key)
+            leader = future is None
+            if leader:
+                future = self._running[key] = Future()
+        if not leader:
+            return future.result()
+        try:
+            outcome = fn()
+        except BaseException as e:
+            future.set_exception(e)
+            raise
+        else:
+            future.set_result(outcome)
+            return outcome
+        finally:
+            with self._lock:
+                del self._running[key]
+
+
+class Pruner:
+    """Deletes records too old to be used, at most once an hour. Ages in seconds; None keeps all."""
+
+    EVERY = 3600.0
+
+    def __init__(self, store, product_age: float | None, miss_age: float | None, url_age: float | None):
+        self._store = store
+        self._ages = (product_age, miss_age, url_age)
+        self._next = 0.0
+        self._lock = threading.Lock()
+
+    def maybe_prune(self):
+        with self._lock:
+            if time.monotonic() < self._next:
+                return
+            self._next = time.monotonic() + self.EVERY
+        now = time.time()
+        try:
+            self._store.prune(*(None if age is None else now - age for age in self._ages))
+        except Exception as e:
+            log.warning("could not prune the store (%s)", e)
+
+
+class CachedTool(SearchTool):
+    """Decorator: serves a SearchTool's results from a store.Store while they are fresh.
+
+    ``ttl``: how long a result is fresh (None: for ever). ``miss_ttl``: how long a "no such
+    product" is remembered, so repeating an unknown query doesn't redo an expensive lookup;
+    upstream failures never are. ``max_stale``: when the lookup fails upstream, an expired
+    result up to this old is returned instead of the error. With ``max_stale`` set (server
+    mode) every result also carries ``fetched_at`` (unix seconds) and ``stale``.
+
+    Entries are kept per store, so two stores using the same SKU format cannot mix.
     """
 
-    MISS_PREFIX = "miss:"
-
-    def __init__(self, tool: SearchTool, cache: ResultCache, ttl: float | None = None,
-                 miss_ttl: float | None = None):
+    def __init__(self, tool: SearchTool, store, ttl: float | None = None,
+                 miss_ttl: float | None = None, max_stale: float | None = None, pruner: Pruner | None = None):
         self._tool = tool
-        self._cache = cache
+        self._store = store
         self._ttl = ttl
         self._miss_ttl = miss_ttl
+        self._max_stale = max_stale
+        self._pruner = pruner
+        base = getattr(tool, "base", None)
+        self._ns = base if isinstance(base, str) else tool.name
+        self._flight = _SingleFlight()
 
     @property
     def name(self) -> str:
         return f"Cached[{self._tool.name}]"
 
-    def _cached(self, key, fn):
+    def _read(self, get, key):
         try:
-            hit = self._cache.get(key, self._ttl)
+            return get(self._ns, [key]).get(key)
         except Exception as e:
-            log.warning("%s: cache read failed (%s); treating as a miss", self.name, e)
-            hit = None
-        if hit is not None:
+            log.warning("%s: store read failed (%s); treating as a miss", self.name, e)
+            return None
+
+    def _write(self, fn, *args):
+        try:
+            fn(self._ns, *args)
+        except Exception as e:
+            log.warning("%s: store write failed (%s); continuing", self.name, e)
+
+    def _stamp(self, data, fetched_at, stale=False):
+        if self._max_stale is None:
+            return data
+        if isinstance(data, list):
+            return [{**d, "fetched_at": fetched_at, "stale": stale} for d in data]
+        return {**data, "fetched_at": fetched_at, "stale": stale}
+
+    def _lookup(self, key, fn):
+        known = self._read(self._store.get_products, key)
+        age = time.time() - known.fetched_at if known else None
+        if known and (self._ttl is None or age <= self._ttl):
             log.debug("%s: cache hit for %s", self.name, key)
-            return hit, None
+            return self._stamp(known.data, known.fetched_at), None
         if self._miss_ttl:
-            try:
-                miss = self._cache.get(self.MISS_PREFIX + key, self._miss_ttl)
-            except Exception as e:
-                log.warning("%s: cache read failed (%s); treating as a miss", self.name, e)
-                miss = None
-            if miss is not None:
+            miss = self._read(self._store.get_misses, key)
+            if miss and time.time() - miss.fetched_at <= self._miss_ttl:
                 log.debug("%s: cached not-found for %s", self.name, key)
-                return None, miss["error"]
+                return None, ErrorText(miss.data, "not_found")
+
         log.debug("%s: cache miss for %s", self.name, key)
         result, error = fn()
         if result:
-            self._write(key, result)
-        elif self._miss_ttl and is_miss(error):
-            self._write(self.MISS_PREFIX + key, {"error": error})
+            now = time.time()
+            self._write(self._store.put_products, {key: result}, now)
+            result = self._stamp(result, now)
+        elif error_kind(error) == "not_found":
+            if self._miss_ttl:
+                self._write(self._store.put_misses, {key: str(error)})
+            if known:  # the store says it is gone: never offer the old record again
+                self._write(self._store.delete_product, key)
+        elif known and self._max_stale is not None and age <= self._max_stale:
+            log.warning("%s: lookup failed for %s (%s); serving data %.0f min old", self.name, key, error, age / 60)
+            return self._stamp(known.data, known.fetched_at, stale=True), None
+        if self._pruner:
+            self._pruner.maybe_prune()
         return result, error
 
-    def _write(self, key, value):
-        try:
-            self._cache.set(key, value)
-        except Exception as e:
-            log.warning("%s: cache write failed (%s); continuing", self.name, e)
-
     def search(self, query):
-        return self._cached(query, lambda: self._tool.search(query))
+        return self._flight.run(query, lambda: self._lookup(query, lambda: self._tool.search(query)))
 
     def search_url(self, url):
         u = normalize_url(url)
-        return self._cached(u, lambda: self._tool.search_url(u))
+        return self._flight.run(u, lambda: self._lookup(u, lambda: self._tool.search_url(u)))
 
 
 class GenericUrlTool(SearchTool):
@@ -219,6 +302,7 @@ class ShopifyHandleTool(SearchTool):
         self._fallback = fallback
 
     def search(self, sku):
+        failure = None
         try:
             variants = parse_shopify_rest(f"{self.base}/products/{sku.lower()}", variant_urls=False)
             match = next((v for v in variants if v["sku"].upper() == sku.upper()), None)
@@ -228,11 +312,16 @@ class ShopifyHandleTool(SearchTool):
             log.debug("%s: handle has no exact SKU match for %s", self.name, sku)
         except Exception as e:
             log.debug("%s: handle lookup failed for %s (%s)", self.name, sku, e)
+            if error_kind(describe(e)) != "not_found":
+                failure = describe(e)
 
         if self._fallback:
             log.debug("%s: falling back to %s", self.name, self._fallback.name)
-            return self._fallback.search(sku)
-        return None, f"SKU {sku} not found on {self.base}"
+            result, error = self._fallback.search(sku)
+            if result or error_kind(error) != "not_found":
+                return result, error
+        # The page could not be read, so finding nothing elsewhere does not mean there is no such SKU.
+        return None, failure or f"SKU {sku} not found on {self.base}"
 
     def search_url(self, url):
         try:
@@ -243,13 +332,29 @@ class ShopifyHandleTool(SearchTool):
             return None, describe(e)
 
 
+def storefront_result(base: str, product: dict, v: dict) -> dict:
+    """A result from a Storefront API product and one of its variants."""
+    available = bool(v.get("availableForSale"))
+    return {
+        "name":         variant_name(product["title"], v.get("title", "")),
+        "sku":          v["sku"],
+        "price":        format_price(v["price"]["amount"]),
+        "in_stock":     available,
+        "stock_status": "in_stock" if available else "out_of_stock",
+        "source":       "shopify_storefront",
+        "url":          f"{base}/products/{product['handle']}",
+    }
+
+
 class ShopifyStorefrontTool(SearchTool):
     """
     Shopify stores queried through the unauthenticated Storefront GraphQL API.
     SKU lookups use full-text ``search`` and require an exact SKU match on a
     variant (never the first hit). URL lookups use ``parse_shopify_rest`` (Storefront
     ``product(handle:)``, then the product's .js endpoint).
-    Any API failure or miss is delegated to ``fallback`` when provided.
+    A SKU the search does not find is delegated to ``fallback`` (the catalog) when provided. An
+    API failure is not: the fallback uses the same API, and after a 429 more requests only
+    make it worse.
     Example: AndyMark, ThriftyBot, CTRE
     """
 
@@ -281,7 +386,7 @@ class ShopifyStorefrontTool(SearchTool):
     }
     """
 
-    def __init__(self, store_base_url: str, fallback: SearchTool | None = None,
+    def __init__(self, store_base_url: str, fallback: ShopifyCatalogTool | None = None,
                  api_version: str = STOREFRONT_API_VERSION, url_map: UrlMap | None = None):
         self.base = store_base_url
         self._fallback = fallback
@@ -295,18 +400,6 @@ class ShopifyStorefrontTool(SearchTool):
     def _find_variant(nodes, sku):
         return next((v for v in nodes if (v.get("sku") or "").upper() == sku.upper()), None)
 
-    def _to_result(self, product: dict, v: dict) -> dict:
-        available = bool(v.get("availableForSale"))
-        return {
-            "name":         variant_name(product["title"], v.get("title", "")),
-            "sku":          v["sku"],
-            "price":        format_price(v["price"]["amount"]),
-            "in_stock":     available,
-            "stock_status": "in_stock" if available else "out_of_stock",
-            "source":       "shopify_storefront",
-            "url":          f"{self.base}/products/{product['handle']}",
-        }
-
     def _lookup(self, sku):
         """Return a result dict or None. Raises on API failure."""
         data = self._graphql(self.SEARCH_QUERY, {"q": sku})
@@ -315,7 +408,7 @@ class ShopifyStorefrontTool(SearchTool):
             variants = p["variants"]
             match = self._find_variant(variants["nodes"], sku)
             if match:
-                return self._to_result(p, match)
+                return storefront_result(self.base, p, match)
         # No match on the first page of any hit: walk further variant pages.
         for p in products:
             variants = p["variants"]
@@ -328,7 +421,7 @@ class ShopifyStorefrontTool(SearchTool):
                 variants = d["product"]["variants"]
                 match = self._find_variant(variants["nodes"], sku)
                 if match:
-                    return self._to_result(p, match)
+                    return storefront_result(self.base, p, match)
         return None
 
     def _from_mapped_url(self, sku):
@@ -354,7 +447,7 @@ class ShopifyStorefrontTool(SearchTool):
             log.debug("%s: Storefront search has no exact SKU match for %s", self.name, sku)
         except Exception as e:
             log.warning("Storefront search failed for %s: %s", sku, e)
-            reason = str(e)
+            return None, describe(e)
         if self._fallback:
             log.debug("%s: falling back to %s", self.name, self._fallback.name)
             return self._fallback.search(sku)
@@ -367,149 +460,151 @@ class ShopifyStorefrontTool(SearchTool):
             return results, None
         except Exception as e:
             log.debug("%s: product lookup failed for %s (%s)", self.name, url, e)
-            if self._fallback:
-                log.debug("%s: falling back to %s", self.name, self._fallback.name)
-                return self._fallback.search_url(url)
             return None, describe(e)
 
 
-class ShopifyCatalogTool(SearchTool):
+class ShopifyCatalogTool:
     """
-    Shopify stores where handle != SKU.
-    Paginates /products.json once to build a full SKU→result catalog,
-    then serves queries directly from memory.
-    Example: AndyMark, ThriftyBot, CTRE
+    A Shopify store's full SKU list, for SKUs its search does not index (AndyMark's configurable
+    products). Not a tool of its own: the fallback of ShopifyStorefrontTool.
+
+    Listing is through the Storefront API, 250 products a request; the website's
+    /products.json is rate limited from the first request. Every page is saved to the store as it
+    arrives (SKU -> URL, and the price and stock seen), together with the cursor, so an
+    interrupted crawl continues where it stopped, even after a restart. A finished list answers
+    for INDEX_TTL before a SKU missing from it causes another crawl.
     """
 
-    def __init__(self, store_base_url: str):
+    PAGE_QUERY = """
+    query ($after: String) {
+      products(first: 250, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          handle
+          title
+          variants(first: 100) {
+            pageInfo { hasNextPage endCursor }
+            nodes { sku title availableForSale price { amount } }
+          }
+        }
+      }
+    }
+    """
+
+    INDEX_TTL = 24 * 3600.0
+    RESUME_WITHIN = 3600.0     # an older cursor is not worth trusting; start again
+    COOLDOWN = 300.0           # after a failed crawl; doubles on each further failure
+    MAX_COOLDOWN = 3600.0
+    MAX_PAGES = 200
+
+    def __init__(self, store_base_url: str, store=None, url_ttl: float | None = None,
+                 api_version: str = STOREFRONT_API_VERSION):
         self.base = store_base_url
-        self._catalog: dict | None = None          # sku_upper → result dict
-        self._by_handle: dict | None = None        # handle → list[result dict]
+        self._store = store or MemoryStore()
+        self._url_ttl = url_ttl
+        # A complete list must not outlive the URLs it consists of.
+        self._index_ttl = self.INDEX_TTL if url_ttl is None else min(self.INDEX_TTL, url_ttl)
+        self._api_version = api_version
         self._lock = threading.Lock()
-        self._failed_at: float | None = None
-        self._failure = ""
 
-    PAGE_DELAY = 0.4
-    MAX_ATTEMPTS = 3
-    MAX_PAGE_BYTES = 25 * 1024 * 1024
-    COOLDOWN = 300.0                               # seconds before retrying a failed build
+    @property
+    def name(self) -> str:
+        return f"{type(self).__name__}({urlparse(self.base).netloc})"
 
-    def _fetch_page(self, page):
-        """Fetch one catalog page, retrying 429 / 5xx / non-JSON with exponential backoff."""
-        last_error = None
-        for attempt in range(self.MAX_ATTEMPTS):
-            if attempt:
-                time.sleep(2 ** attempt)
-            try:
-                r = safe_get(
-                    f"{self.base}/products.json?limit=250&page={page}",
-                    max_bytes=self.MAX_PAGE_BYTES, timeout=15,
-                )
-                if r.status_code == 429 or r.status_code >= 500:
-                    last_error = f"HTTP {r.status_code}"
-                    continue
-                r.raise_for_status()
-                return r.json().get("products", [])
-            except FetchError:
-                raise
-            except (requests.RequestException, ValueError) as e:
-                last_error = str(e)
-        raise RuntimeError(
-            f"Catalog page {page} of {self.base} failed after "
-            f"{self.MAX_ATTEMPTS} attempts: {last_error}"
-        )
+    @property
+    def _state_key(self):
+        return f"catalog:{self.base}"
 
-    def _build(self):
-        """Build the full catalog. Raises on failure so a partial catalog is never stored."""
-        catalog = {}
-        by_handle = {}
-        page = 1
-        while True:
-            products = self._fetch_page(page)
-            if not products:
-                break
-            for p in products:
-                url = f"{self.base}/products/{p['handle']}"
-                handle_results = []
-                for v in p.get("variants", []):
-                    s = v.get("sku", "")
-                    if not s:
-                        continue
-                    variant_title = v.get("title", "")
-                    name = p["title"] if not variant_title or variant_title == "Default Title" \
-                           else f"{p['title']} – {variant_title}"
-                    available = v.get("available", False)
-                    entry = {
-                        "name":         name,
-                        "sku":          s,
-                        "price":        str(v.get("price", "")),
-                        "in_stock":     available,
-                        "stock_status": "in_stock" if available else "out_of_stock",
-                        "source":       "shopify_catalog",
-                        "url":          url,
-                    }
-                    catalog[s.upper()] = entry
-                    handle_results.append(entry)
-                if handle_results:
-                    by_handle[p["handle"]] = handle_results
-            page += 1
-            time.sleep(self.PAGE_DELAY)
-        self._by_handle = by_handle
-        self._catalog = catalog
-        log.debug("%s: built catalog with %d SKUs", self.name, len(catalog))
+    def _graphql(self, query, variables):
+        return storefront_graphql(self.base, query, variables, self._api_version)
+
+    def _save(self, products) -> int:
+        found = {}
+        for p in products:
+            variants = p["variants"]
+            while True:
+                for v in variants["nodes"]:
+                    if v.get("sku"):
+                        found[v["sku"].upper()] = storefront_result(self.base, p, v)
+                if not variants["pageInfo"]["hasNextPage"]:
+                    break
+                more = self._graphql(ShopifyStorefrontTool.VARIANTS_QUERY, {
+                    "handle": p["handle"], "after": variants["pageInfo"]["endCursor"]})["product"]
+                if more is None:  # removed while we were listing
+                    break
+                variants = more["variants"]
+        self._store.put_products(self.base, found)
+        self._store.put_urls(self.base, {sku: r["url"] for sku, r in found.items()})
+        return len(found)
+
+    def _crawl(self, state):
+        now = time.time()
+        if state.get("cursor") and now - state.get("progress_at", 0) <= self.RESUME_WITHIN:
+            cursor = state["cursor"]
+            log.info("%s: resuming the catalog crawl", self.name)
+        else:
+            cursor = None
+        try:
+            for _ in range(self.MAX_PAGES):
+                page = self._graphql(self.PAGE_QUERY, {"after": cursor})["products"]
+                count = self._save(page["nodes"])
+                log.debug("%s: catalog page with %d SKUs", self.name, count)
+                if not page["pageInfo"]["hasNextPage"]:
+                    break
+                cursor = page["pageInfo"]["endCursor"]
+                self._store.put_state(self._state_key, {**state, "cursor": cursor, "progress_at": time.time()})
+            else:
+                raise RuntimeError(f"catalog has more than {self.MAX_PAGES} pages")
+        except Exception:
+            failures = state.get("failures", 0) + 1
+            wait = min(self.COOLDOWN * 2 ** min(failures - 1, 10), self.MAX_COOLDOWN)
+            self._store.put_state(self._state_key, {
+                **state, "cursor": cursor, "progress_at": time.time(),
+                "failures": failures, "retry_at": time.time() + wait})
+            raise
+        self._store.put_state(self._state_key, {"completed_at": time.time()})
+        log.info("%s: catalog crawl finished", self.name)
 
     def _ensure(self):
-        """Build the catalog in one thread; concurrent callers fail fast instead of waiting.
-        A failed build is not retried until COOLDOWN has passed (callers get the same error)."""
-        if self._catalog is not None:
+        """Crawl in one thread if the list is missing or old; concurrent callers fail fast."""
+        def complete(state):
+            return time.time() - state.get("completed_at", 0) <= self._index_ttl
+
+        if complete(self._store.get_state(self._state_key) or {}):
             return
         if not self._lock.acquire(blocking=False):
-            raise RuntimeError("catalog build in progress")
+            raise CatalogUnavailable("catalog crawl in progress")
         try:
-            if self._catalog is not None:
+            state = self._store.get_state(self._state_key) or {}
+            if complete(state):
                 return
-            if self._failed_at is not None and time.monotonic() - self._failed_at < self.COOLDOWN:
-                raise RuntimeError(f"catalog build failed recently; not retrying yet ({self._failure})")
-            try:
-                self._build()
-            except Exception as e:
-                self._failed_at = time.monotonic()
-                self._failure = str(e)
-                raise
-            self._failed_at = None
+            if time.time() < state.get("retry_at", 0):
+                raise CatalogUnavailable("catalog crawl failed recently; not retrying yet")
+            self._crawl(state)
         finally:
             self._lock.release()
 
     def search(self, sku):
+        """The product as of the last crawl if that has only just run, else its URL's current data."""
+        started = time.time()
         try:
             self._ensure()
+            url = self._store.get_url(self.base, sku.upper())
+            if url is None or (self._url_ttl is not None and started - url.fetched_at > self._url_ttl):
+                return None, ErrorText(f"SKU {sku} not found in catalog of {self.base}", "not_found")
+            known = self._store.get_products(self.base, [sku.upper()]).get(sku.upper())
+            if known and known.fetched_at >= started:
+                result = known.data
+            else:
+                result = next((v for v in parse_shopify_rest(url.data, variant_urls=False)
+                               if v["sku"].upper() == sku.upper()), None)
+                if result is None:
+                    return None, ErrorText(f"SKU {sku} not found on {url.data}", "not_found")
+                result = {**result, "source": "shopify_storefront"}
         except Exception as e:
             return None, describe(e)
-        result = self._catalog.get(sku.upper())
-        if not result:
-            return None, f"SKU {sku} not found in catalog of {self.base}"
         log.debug("%s: catalog hit for %s", self.name, sku)
         return result, None
-
-    def search_url(self, url):
-        # Extract handle from URL path: /products/{handle}
-        path = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
-        try:
-            self._ensure()
-            results = self._by_handle.get(path)
-            if results:
-                log.debug("%s: catalog hit for %s", self.name, path)
-                return results, None
-        except Exception as e:
-            log.debug("%s: catalog unavailable (%s); trying JSON-LD", self.name, e)
-        # Catalog might not be built yet or handle not found; fall back to JSON-LD
-        try:
-            r = _fetch(url)
-            results = parse_json_ld(url, r.text)
-            log.debug("%s: JSON-LD hit for %s", self.name, url)
-            return results, None
-        except Exception as e:
-            return None, describe(e)
 
 
 class JsonLdHandleTool(SearchTool):
@@ -594,7 +689,7 @@ class BigCommerceSearchTool(SearchTool):
     def _variant(self, url, pid, name, attr, value, label, upc=None):
         endpoint = f"{self.base}/remote/v1/product-attributes/{pid}"
         _check_url(endpoint)
-        r = netguard.http_post(endpoint, headers=HEADERS, timeout=10, allow_redirects=False, stream=True,
+        r = throttle.send(netguard.http_post, endpoint, headers=HEADERS, timeout=10, allow_redirects=False, stream=True,
                           data={"action": "add", "product_id": pid, "qty[]": 1,
                                 f"attribute[{attr}]": value})
         if 300 <= r.status_code < 400:
@@ -790,7 +885,7 @@ class BigCommerceSearchTool(SearchTool):
             product_url = card["href"].split("?")[0]
             if product_url not in seen:
                 seen.append(product_url)
-        err, checked = None, False
+        failure = None
         for product_url in seen[:self.MAX_SEARCH_CANDIDATES]:
             log.debug("%s: search page candidate %s", self.name, product_url)
             try:
@@ -798,15 +893,16 @@ class BigCommerceSearchTool(SearchTool):
             except UpcBudgetExceeded as e:
                 return None, describe(e)
             except Exception as e:
-                err = str(e)
+                # A candidate that is gone is no match; one that could not be read might be the match.
+                if error_kind(describe(e)) != "not_found":
+                    failure = describe(e)
                 continue
-            checked = True
             if match:
                 log.debug("%s: search page hit for %s", self.name, query)
                 if self._url_map:
                     self._url_map.set(self.base, map_key, product_url)
                 return match, None
-        return None, (None if checked else err) or f"{kind} mismatch: {query} not found in search results"
+        return None, failure or f"{kind} mismatch: {query} not found in search results"
 
 
 class UpcBudgetExceeded(RuntimeError):

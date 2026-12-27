@@ -77,23 +77,43 @@ python main.py --cache-file cache.json --cache-ttl 1 --map-ttl 24
 python main.py --cache-file cache.json --cache-ttl 0
 ```
 
-There are two cache layers over the same backend:
+Two kinds of data are kept:
 
-| Layer | Holds | Default TTL | Flag |
-|---|---|---|---|
-| Result cache | full lookup result (price, stock) | 10 minutes | `--cache-ttl` |
-| URL map | SKU → product page URL (AndyMark, ThriftyBot, CTRE, goBILDA, and the WCP fallback) | 7 days | `--map-ttl` |
+| Data | Holds | Default lifetime | `pipe` flag | `serve` variable |
+|---|---|---|---|---|
+| Results | full lookup result (price, stock) | 10 minutes | `--cache-ttl` | `CACHE_TTL` |
+| URL map | SKU → product page URL | 7 days | `--map-ttl` | `CACHE_MAP_TTL` |
 
-When the result cache expires, a URL map hit goes straight to the product page and
-skips the search. If that page 404s or no longer has the SKU, the entry is dropped
-and the search runs again. `serve` caches in memory by default (per process, bounded, least recently used evicted) and takes its
-cache settings from the `CACHE_*` environment variables;
-`pipe` does not cache unless given `--cache-file`. A cache file is safe for one process at a time:
-two processes sharing a file can overwrite each other's entries.
+When a result expires, a URL map hit goes straight to the product page and skips the search. If that
+page 404s or no longer has the SKU, the entry is dropped and the search runs again. An answer of "no such
+product" is remembered for 10 minutes; upstream failures never are.
 
-For AndyMark, ThriftyBot, and CTRE, lookups use Storefront API search. Only when that finds
-no exact SKU match does the first query fall back to fetching the full product
-catalog (kept in memory for the rest of the session).
+`pipe` does not cache unless given `--cache-file`. That file is safe for one process at a time.
+
+`serve` always caches: in memory, or in the store named by `STORE_URL`, which survives restarts:
+
+```bash
+STORE_URL=sqlite:///data/part-finder.db uv run python main.py serve
+```
+
+SQLite is the only persistent backend so far. Others can be added behind the `Store` interface in `store.py`.
+
+### When a store rate limits us or is down (`serve`)
+
+- After a 429, nothing more is sent to that store until the cooldown ends: the store's `Retry-After`, or
+  30 s doubling up to 15 min. A 429 from a Shopify store's website does not stop its API, which has its own limit.
+- At most 2 requests at a time wait on one store, at least 0.2 s apart, and simultaneous lookups of the same SKU
+  share one request.
+- A lookup that fails upstream returns the last known result if it is at most `CACHE_MAX_STALE` old (7 days),
+  marked `"stale": true`. `fetchedAt` says when the data was read. The deprecated `/lookup` cannot
+  express this, so it reports the failure instead.
+
+### Catalog crawl
+
+AndyMark's search does not index its configurable products. When Storefront search finds no exact match at
+AndyMark, ThriftyBot or CTRE, the store's whole product list is read through the same API (8 requests
+for AndyMark) and every SKU's URL, price and stock is saved. The list answers for 24 hours before another unknown SKU
+causes a new crawl. An interrupted crawl continues where it stopped.
 
 ### Checking the cache against live stores
 
@@ -118,7 +138,7 @@ every problem listed. See [docs/configuration.md](docs/configuration.md).
 
 ```bash
 uv run python main.py serve                                  # API on :8080, ops on :9090
-LISTEN_ADDR=127.0.0.1:8080 CACHE_FILE=cache.json uv run python main.py serve
+LISTEN_ADDR=127.0.0.1:8080 STORE_URL=sqlite:///tmp/part-finder.db uv run python main.py serve
 ```
 
 **Intended for in-cluster use.** The only access control is the optional `API_KEY` (`X-API-Key`
@@ -133,7 +153,7 @@ docker build --build-arg APP_VERSION=1.2.3 --build-arg APP_COMMIT=$(git rev-pars
 docker run --rm --read-only -p 8080:8080 -p 9090:9090 part-finder
 ```
 
-The image runs as `65532:65532`, works with a read-only root filesystem (a `CACHE_FILE` needs a
+The image runs as `65532:65532`, works with a read-only root filesystem (a SQLite `STORE_URL` needs a
 writable volume), exposes 8080 (API) and 9090 (ops), and runs `python main.py serve` as PID 1.
 CI publishes `ghcr.io/team6083/part-finder`.
 
@@ -266,8 +286,6 @@ On goBILDA, only the UPC of a page's default variant is found: its option labels
 SKU, so options are not queried. 13- and 14-digit codes with leading zeros are reduced to the
 12-digit UPC-A before searching. One UPC lookup can check several candidate pages and each of
 their options, so it stops starting new requests after `UPC_BUDGET` (default 30s).
-With a cache, a UPC that no store has is remembered as `not found` for 10 minutes, so repeating it
-doesn't search both stores again. Upstream failures (timeouts, budget) are never cached.
 With a cache, the UPC → product page mapping goes in the URL map like SKUs do.
 
 Direct URLs from any supported store are also accepted.
@@ -295,8 +313,8 @@ Edit `rules.py` and add a `Rule` to `build_rules()`.
 Rule(w(ShopifyHandleTool("https://example.com")),
      sku(r"^ex-\d+$"), domain("www.example.com", "example.com"))
 
-# Shopify — SKU is not the handle, needs catalog scan (like AndyMark)
-Rule(w(ShopifyCatalogTool("https://example.com")),
+# Shopify — SKU is not the handle (like AndyMark): search, then the full catalog
+Rule(w(storefront("https://example.com")),
      sku(r"^ex-\d+"), domain("www.example.com", "example.com"))
 
 # BigCommerce — search-based (like goBILDA)
@@ -340,7 +358,9 @@ part-finder/
 ├── logging_setup.py# JSON logging
 ├── netguard.py     # outbound HTTP: public IPs only, no proxies
 ├── parsers.py      # HTTP fetch, Shopify Storefront API / .js, JSON-LD
-├── cache.py        # ResultCache, MemoryCache, FileCache
+├── throttle.py     # per-store request limits and cooldowns after a 429
+├── store.py        # Store interface; memory and SQLite backends
+├── cache.py        # UrlMap; MemoryCache and FileCache under the simple stores
 ├── tools.py        # SearchTool and all store implementations
 ├── rules.py        # sku(), domain(), Rule, build_rules, resolve
 ├── formatters.py   # format_human, format_tsv

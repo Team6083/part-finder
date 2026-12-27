@@ -27,7 +27,7 @@ WORKDIR /app
 COPY *.py ./
 
 # Numeric IDs, so Kubernetes can verify runAsNonRoot. Nothing under /app is written at runtime;
-# a CACHE_FILE needs a writable volume.
+# a SQLite STORE_URL needs a writable volume.
 USER 65532:65532
 EXPOSE 8080 9090
 

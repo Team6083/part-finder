@@ -8,6 +8,7 @@ from urllib.parse import urlparse, urljoin, parse_qs, unquote
 from urllib3.util import parse_url
 
 import netguard
+import throttle
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ def safe_get(url, max_bytes=MAX_BODY_BYTES, timeout=10):
     """GET with manual redirects (each hop host-checked) and a response size cap. No status check."""
     for _ in range(MAX_REDIRECTS + 1):
         _check_url(url)
-        r = netguard.http_get(url, headers=HEADERS, timeout=timeout, allow_redirects=False, stream=True)
+        r = throttle.send(netguard.http_get, url, headers=HEADERS, timeout=timeout, allow_redirects=False, stream=True)
         if r.status_code in _REDIRECT_CODES:
             location = r.headers.get("Location")
             r.close()
@@ -157,8 +158,8 @@ def storefront_graphql(base: str, query: str, variables: dict,
     """
     endpoint = f"{base}/api/{api_version}/graphql.json"
     _check_url(endpoint)
-    r = netguard.http_post(
-        endpoint,
+    r = throttle.send(
+        netguard.http_post, endpoint,
         json={"query": query, "variables": variables},
         headers={**HEADERS, "Content-Type": "application/json"},
         timeout=10,

@@ -21,6 +21,10 @@ class ResultCache(ABC):
     def set(self, key: str, result: dict) -> None:
         """Store a result dict with the current timestamp."""
 
+    def set_many(self, items: dict[str, dict]) -> None:
+        for key, result in items.items():
+            self.set(key, result)
+
     @abstractmethod
     def delete(self, key: str) -> None:
         """Remove a key; a missing key is not an error."""
@@ -115,9 +119,12 @@ class FileCache(ResultCache):
             return _read_entry(self._load().get(key), ttl)
 
     def set(self, key, result):
+        self.set_many({key: result})
+
+    def set_many(self, items):
         with self._lock:
             data = self._load()
-            data[key] = _entry(result)
+            data.update({key: _entry(result) for key, result in items.items()})
             self._save(data)
 
     def delete(self, key):
@@ -128,37 +135,34 @@ class FileCache(ResultCache):
 
 
 class UrlMap:
-    """SKU -> product URL lookup layered on a ResultCache (long TTL).
+    """SKU -> product URL lookup layered on a store.Store (long TTL).
 
-    Lets a tool skip its search step: a hit goes straight to the product page.
-    Keys are prefixed so they never collide with result-cache keys.
+    Lets a tool skip its search step: a hit goes straight to the product page. A failing
+    store costs the shortcut, never the lookup.
     """
 
-    PREFIX = "map:"
-
-    def __init__(self, cache: ResultCache, ttl: float | None = None):
-        self._cache = cache
+    def __init__(self, store, ttl: float | None = None):
+        self._store = store
         self._ttl = ttl
-
-    def _key(self, store: str, sku: str) -> str:
-        return f"{self.PREFIX}{store}|{sku.upper()}"
 
     def get(self, store: str, sku: str) -> str | None:
         try:
-            hit = self._cache.get(self._key(store, sku), self._ttl)
+            hit = self._store.get_url(store, sku.upper())
         except Exception as e:
             log.warning("URL map read failed (%s); treating as a miss", e)
             return None
-        return hit["url"] if hit else None
+        if hit is None or (self._ttl is not None and time.time() - hit.fetched_at > self._ttl):
+            return None
+        return hit.data
 
     def set(self, store: str, sku: str, url: str) -> None:
         try:
-            self._cache.set(self._key(store, sku), {"url": url})
+            self._store.put_urls(store, {sku.upper(): url})
         except Exception as e:
             log.warning("URL map write failed (%s); continuing without it", e)
 
     def delete(self, store: str, sku: str) -> None:
         try:
-            self._cache.delete(self._key(store, sku))
+            self._store.delete_url(store, sku.upper())
         except Exception as e:
             log.warning("URL map delete failed (%s); continuing", e)

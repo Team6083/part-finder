@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Query, Request, Security
@@ -13,7 +14,6 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from cache import ResultCache
 from config import DEFAULT_MAX_BATCH
 from errors import (
     FAILURES,
@@ -27,9 +27,12 @@ from errors import (
     fields_from_pydantic,
     invalid_request,
 )
+import throttle
 from middleware import RequestContextMiddleware
 from parsers import set_allowed_hosts
 from rules import UnsupportedInput, allowed_hosts, build_rules, resolve
+from store import Store
+from throttle import Throttle
 from tools import error_kind
 
 log = logging.getLogger(__name__)
@@ -67,6 +70,10 @@ class LookupItem(BaseModel):
     stockStatus: str = Field("", description="`in_stock`, `out_of_stock`, `preorder` or `unknown`; empty on error.")
     source: str = ""
     url: str = ""
+    fetchedAt: datetime | None = Field(None, description="When price and stock were read from the store (UTC); "
+                                                         "null on error.")
+    stale: bool = Field(False, description="True when the store could not be reached and this is an older "
+                                           "answer, past its normal cache time. `fetchedAt` says how old.")
     error: ItemError | None = None
 
 
@@ -88,11 +95,14 @@ class LegacyLookupResult(BaseModel):
 
 
 def _item_from_result(query: str, result: dict) -> dict:
+    at = result.get("fetched_at")
     return {
         "query": query, "status": "ok",
         "name": result.get("name", ""), "sku": result.get("sku", ""), "price": result.get("price", ""),
         "inStock": result.get("in_stock"), "stockStatus": result.get("stock_status", ""),
-        "source": result.get("source", ""), "url": result.get("url", ""), "error": None,
+        "source": result.get("source", ""), "url": result.get("url", ""),
+        "fetchedAt": datetime.fromtimestamp(at, UTC).replace(microsecond=0) if at else None,
+        "stale": result.get("stale", False), "error": None,
     }
 
 
@@ -110,10 +120,10 @@ def _responses(*statuses: int) -> dict:
     return {s: ERROR_RESPONSES[s] for s in statuses}
 
 
-def create_app(cache: ResultCache | None = None, ttl: float | None = None,
+def create_app(store: Store | None = None, ttl: float | None = None,
                map_ttl: float | None = None, api_key: str | None = None,
                max_batch: int | None = None, upc_budget: float | None = None,
-               app_version: str = "dev", app_commit: str = "unknown") -> FastAPI:
+               max_stale: float | None = None, app_version: str = "dev", app_commit: str = "unknown") -> FastAPI:
     # No /docs, /redoc or /openapi.json routes: their scripts come from a CDN, which a strict
     # CSP forbids. The contract is committed as api/openapi.yaml (scripts/gen_openapi.py).
     app = FastAPI(
@@ -135,9 +145,10 @@ def create_app(cache: ResultCache | None = None, ttl: float | None = None,
         __config__=ConfigDict(extra="forbid"),
         queries=(list[QueryStr], Field(max_length=max_batch, description="SKUs, UPC/EAN barcodes or product URLs.")),
     )
-    rules = build_rules(cache, ttl, map_ttl, upc_budget)
+    rules = build_rules(store, ttl, map_ttl, upc_budget, max_stale)
     # Only store hosts may be fetched, including every redirect hop.
     set_allowed_hosts(allowed_hosts(rules))
+    throttle.configure(Throttle(store))
 
     app.add_middleware(RequestContextMiddleware, app_version=app_version, app_commit=app_commit)
 
@@ -191,6 +202,8 @@ def create_app(cache: ResultCache | None = None, ttl: float | None = None,
 
     def _legacy_items(q: str) -> list[dict]:
         results, failure = _lookup(q)
+        if not failure and any(r.get("stale") for r in results):
+            failure = "unavailable"  # this shape cannot say that the data is old, so don't pass it off as current
         if failure:
             return [{"status": "error", "url": q, "error": LEGACY_MESSAGES.get(failure, "upstream error")}]
         return [{"status": "ok", **r} for r in results]

@@ -10,6 +10,7 @@ import os
 import config
 from cache import FileCache
 from rules import build_rules, resolve
+from store import KeyValueStore
 from formatters import TSV_HEADER, format_tsv, format_human
 
 
@@ -53,7 +54,7 @@ def _setup_logging(verbose):
 def _make_cache(args):
     ttl = None if args.cache_ttl == 0 else args.cache_ttl * 3600
     map_ttl = None if args.map_ttl == 0 else args.map_ttl * 3600
-    cache = None if args.no_cache or not args.cache_file else FileCache(args.cache_file)
+    cache = None if args.no_cache or not args.cache_file else KeyValueStore(FileCache(args.cache_file))
     return cache, ttl, map_ttl
 
 

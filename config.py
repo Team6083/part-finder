@@ -11,6 +11,8 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from store import check_store_url
+
 DEFAULT_LISTEN_ADDR = ":8080"
 DEFAULT_METRICS_LISTEN_ADDR = ":9090"
 DEFAULT_LOG_LEVEL = "info"
@@ -20,6 +22,7 @@ DEFAULT_UPC_BUDGET = 30.0
 DEFAULT_CACHE_MAX_ENTRIES = 10_000
 DEFAULT_CACHE_TTL = 10 * 60.0          # price/stock results
 DEFAULT_CACHE_MAP_TTL = 7 * 24 * 3600.0  # SKU -> product URL
+DEFAULT_CACHE_MAX_STALE = 7 * 24 * 3600.0  # expired results, while the store is unreachable
 
 LOG_LEVELS = ("debug", "info", "warn", "error")
 
@@ -60,9 +63,10 @@ class Settings:
     max_batch: int
     upc_budget: float
     cache_max_entries: int
-    cache_file: str | None
+    store_url: str | None  # None: in memory
     cache_ttl: float | None      # seconds; None = never expires
     cache_map_ttl: float | None
+    cache_max_stale: float | None  # None: never serve an expired result
     storefront_api_version: str
     app_version: str
     app_commit: str
@@ -78,9 +82,10 @@ class Settings:
             "MAX_BATCH": self.max_batch,
             "UPC_BUDGET": f"{self.upc_budget:g}s",
             "CACHE_MAX_ENTRIES": self.cache_max_entries,
-            "CACHE_FILE": self.cache_file or "unset",
+            "STORE_URL": self.store_url or "unset (in memory)",
             "CACHE_TTL": "never" if self.cache_ttl is None else f"{self.cache_ttl:g}s",
             "CACHE_MAP_TTL": "never" if self.cache_map_ttl is None else f"{self.cache_map_ttl:g}s",
+            "CACHE_MAX_STALE": "off" if self.cache_max_stale is None else f"{self.cache_max_stale:g}s",
             "SHOPIFY_STOREFRONT_API_VERSION": self.storefront_api_version,
             "APP_VERSION": self.app_version,
             "APP_COMMIT": self.app_commit,
@@ -157,6 +162,9 @@ def load(env: Mapping[str, str]) -> Settings:
         seconds = parse_duration(raw)
         return None if seconds == 0 else seconds  # 0 = never expire
 
+    def max_stale(raw):
+        return None if raw.strip().lower() == "off" else positive_duration(raw)
+
     def positive_int(raw):
         if not raw.strip().isascii() or not raw.strip().isdigit() or int(raw) < 1:
             raise ValueError(f"must be an integer >= 1, got {raw!r}")
@@ -196,9 +204,10 @@ def load(env: Mapping[str, str]) -> Settings:
         max_batch=field("MAX_BATCH", DEFAULT_MAX_BATCH, positive_int),
         upc_budget=field("UPC_BUDGET", DEFAULT_UPC_BUDGET, positive_duration),
         cache_max_entries=field("CACHE_MAX_ENTRIES", DEFAULT_CACHE_MAX_ENTRIES, positive_int),
-        cache_file=_get(env, "CACHE_FILE"),
+        store_url=field("STORE_URL", None, lambda raw: check_store_url(raw.strip())),
         cache_ttl=field("CACHE_TTL", DEFAULT_CACHE_TTL, ttl),
         cache_map_ttl=field("CACHE_MAP_TTL", DEFAULT_CACHE_MAP_TTL, ttl),
+        cache_max_stale=field("CACHE_MAX_STALE", DEFAULT_CACHE_MAX_STALE, max_stale),
         storefront_api_version=field("SHOPIFY_STOREFRONT_API_VERSION", _default_storefront_version(),
                                      storefront_version),
         app_version=_get(env, "APP_VERSION") or "dev",
