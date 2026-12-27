@@ -7,9 +7,11 @@ from bs4 import BeautifulSoup
 from urllib.parse import urlparse, urljoin, parse_qs, unquote
 from urllib3.util import parse_url
 
+import netguard
+
 log = logging.getLogger(__name__)
 
-STOREFRONT_API_VERSION = os.environ.get("SHOPIFY_STOREFRONT_API_VERSION", "2026-07")
+STOREFRONT_API_VERSION = os.environ.get("SHOPIFY_STOREFRONT_API_VERSION") or "2026-07"
 MAX_VARIANT_PAGES = 25  # 100 variants per page
 
 HEADERS = {
@@ -34,14 +36,16 @@ class FetchError(ValueError):
 
 
 def set_allowed_hosts(hosts) -> None:
-    """Restrict every fetch (and each redirect hop) to these hosts and their subdomains.
-    None lifts the restriction (CLI with generic URL fallback)."""
+    """Restrict every fetch (and each redirect hop) to exactly these hostnames, and connect only to
+    public IP addresses (see netguard). None lifts both (CLI with generic URL fallback)."""
     global _allowed_hosts
     _allowed_hosts = None if hosts is None else frozenset(h.lower() for h in hosts)
+    netguard.set_guard(hosts is not None)
 
 
 def host_matches(host: str, domains) -> bool:
-    return any(host == d or host.endswith("." + d) for d in domains)
+    """Exact hostname match; a subdomain of a listed host is not the listed host."""
+    return host in domains
 
 
 def url_host(url: str) -> str | None:
@@ -59,8 +63,11 @@ def _check_url(url: str) -> None:
     host = url_host(url)
     if host is None:
         raise FetchError("unsupported URL")
-    if _allowed_hosts is not None and not host_matches(host, _allowed_hosts):
-        raise FetchError(f"host not allowed: {host}")
+    if _allowed_hosts is not None:
+        if not host_matches(host, _allowed_hosts):
+            raise FetchError(f"host not allowed: {host}")
+        if parse_url(url).port not in (None, 80, 443):
+            raise FetchError(f"port not allowed: {host}")
 
 
 def read_capped(r, max_bytes: int) -> None:
@@ -81,7 +88,7 @@ def safe_get(url, max_bytes=MAX_BODY_BYTES, timeout=10):
     """GET with manual redirects (each hop host-checked) and a response size cap. No status check."""
     for _ in range(MAX_REDIRECTS + 1):
         _check_url(url)
-        r = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=False, stream=True)
+        r = netguard.http_get(url, headers=HEADERS, timeout=timeout, allow_redirects=False, stream=True)
         if r.status_code in _REDIRECT_CODES:
             location = r.headers.get("Location")
             r.close()
@@ -150,7 +157,7 @@ def storefront_graphql(base: str, query: str, variables: dict,
     """
     endpoint = f"{base}/api/{api_version}/graphql.json"
     _check_url(endpoint)
-    r = requests.post(
+    r = netguard.http_post(
         endpoint,
         json={"query": query, "variables": variables},
         headers={**HEADERS, "Content-Type": "application/json"},

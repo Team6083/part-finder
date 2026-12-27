@@ -15,7 +15,7 @@ from rules import build_rules, resolve
 from parsers import FetchError, format_cents, parse_shopify_rest
 from tools import (
     CachedTool, ShopifyCatalogTool, ShopifyStorefrontTool, ShopifyHandleTool, BigCommerceSearchTool,
-    UpcTool, normalize_upc, same_upc,
+    UpcTool, describe, error_kind, normalize_upc, same_upc,
 )
 
 
@@ -117,7 +117,7 @@ class ShopifyVariantUrlTest(unittest.TestCase):
         self.assertEqual(r["url"], "https://s.com/products/wcp-2")
 
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_mapped_sku_url_matches_fresh_search(self, post, fetch):
         url_map = UrlMap(MemoryCache(), None)
         url_map.set("https://s.com", "AM-2", "https://s.com/products/gear")
@@ -143,7 +143,7 @@ class CatalogRetryTest(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    @mock.patch("tools.requests.get")
+    @mock.patch("netguard.http_get")
     def test_retries_then_succeeds(self, get):
         get.side_effect = [
             _resp(200, _page("a", "A-1")),
@@ -155,7 +155,7 @@ class CatalogRetryTest(unittest.TestCase):
         self.assertIn("A-1", self.tool._catalog)
         self.assertEqual(get.call_count, 4)
 
-    @mock.patch("tools.requests.get")
+    @mock.patch("netguard.http_get")
     def test_failure_does_not_store_partial_catalog(self, get):
         get.side_effect = [_resp(200, _page("a", "A-1"))] + [_resp(429)] * 3
         result, error = self.tool.search("A-1")
@@ -183,7 +183,7 @@ def _http_error(status):
 class StorefrontTest(unittest.TestCase):
     _node = staticmethod(_node)
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_requires_exact_sku_match(self, post):
         post.return_value = _resp(200, {"data": {"search": {"nodes": [
             self._node("wrong", ["AM-1"]), self._node("right", ["AM-2"])]}}})
@@ -192,7 +192,7 @@ class StorefrontTest(unittest.TestCase):
         self.assertEqual(r["price"], "167.00")
         self.assertEqual(r["source"], "shopify_storefront")
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_no_exact_match_uses_fallback(self, post):
         post.return_value = _resp(200, {"data": {"search": {"nodes": [self._node("x", ["AM-1"])]}}})
         fb = mock.Mock()
@@ -200,7 +200,7 @@ class StorefrontTest(unittest.TestCase):
         r, e = ShopifyStorefrontTool("https://s.com", fallback=fb).search("AM-2")
         self.assertEqual(r, {"sku": "AM-2"})
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_graphql_errors_use_fallback(self, post):
         post.return_value = _resp(200, {"errors": [{"message": "boom"}]})
         fb = mock.Mock()
@@ -208,7 +208,7 @@ class StorefrontTest(unittest.TestCase):
         r, e = ShopifyStorefrontTool("https://s.com", fallback=fb).search("AM-2")
         fb.search.assert_called_once_with("AM-2")
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_paginates_variants(self, post):
         post.side_effect = [
             _resp(200, {"data": {"search": {"nodes": [self._node("big", ["AM-1"], has_next=True)]}}}),
@@ -230,7 +230,8 @@ class UrlMapTest(unittest.TestCase):
             self.assertIsNone(m.get("s", "am-1"))
 
     def test_file_cache_delete(self):
-        import tempfile, os
+        import os
+        import tempfile
         with tempfile.TemporaryDirectory() as d:
             c = FileCache(os.path.join(d, "c.json"))
             c.delete("missing")
@@ -253,7 +254,7 @@ class StorefrontUrlMapTest(unittest.TestCase):
                                         "price": 100, "available": True}]}))
 
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_second_lookup_skips_search(self, post, fetch):
         post.return_value = _resp(200, {"data": {"search": {"nodes": [self._node("h", ["AM-2"])]}}})
         fetch.return_value = self._js("AM-2")
@@ -266,7 +267,7 @@ class StorefrontUrlMapTest(unittest.TestCase):
         self.assertEqual(r["price"], "1.00")
 
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_stale_mapping_is_dropped_and_researched(self, post, fetch):
         self.map.set("https://s.com", "AM-2", "https://s.com/products/gone")
         fetch.side_effect = _http_error(404)
@@ -276,7 +277,7 @@ class StorefrontUrlMapTest(unittest.TestCase):
         self.assertEqual(self.map.get("https://s.com", "AM-2"), "https://s.com/products/new")
 
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_mapping_with_sku_mismatch_is_dropped(self, post, fetch):
         self.map.set("https://s.com", "AM-2", "https://s.com/products/old")
         fetch.return_value = self._js("OTHER")
@@ -314,7 +315,7 @@ class BigCommerceVariantTest(unittest.TestCase):
             '"offers":{"price":"8.75","url":"u"}}</script>')
     SEARCH = '<li class="product"><article class="card"><figure class="card-figure"><a href="https://r.com/c/?q=1">c</a></figure></article></li>'
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     @mock.patch("tools._fetch")
     def test_variant_sku_resolved_via_options(self, fetch, post):
         fetch.side_effect = [mock.Mock(text=self.SEARCH), mock.Mock(text=self.PAGE)]
@@ -383,7 +384,7 @@ class UpcTest(unittest.TestCase):
         self.assertIsNone(r)
         self.assertIn("mismatch", e)
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     @mock.patch("tools._fetch")
     def test_variant_matched_by_option_upc(self, fetch, post):
         fetch.side_effect = [mock.Mock(text=self.SEARCH.format("c")), mock.Mock(text=self.VARIANTS)]
@@ -392,7 +393,7 @@ class UpcTest(unittest.TestCase):
         self.assertIsNone(e)
         self.assertEqual((r["sku"], r["source"]), ("REV-21-2110", "bigcommerce_variant"))
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     @mock.patch("tools._fetch")
     def test_variant_stops_at_first_match(self, fetch, post):
         fetch.side_effect = [mock.Mock(text=self.SEARCH.format("c")), mock.Mock(text=self.VARIANTS)]
@@ -423,7 +424,7 @@ class UpcTest(unittest.TestCase):
         self.assertEqual(r["sku"], "REV-21-1652")
         self.assertEqual(a.search_upc.call_args.args[0], "722787604379")
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     @mock.patch("tools._fetch")
     def test_failing_option_does_not_hide_a_later_match(self, fetch, post):
         fetch.side_effect = [mock.Mock(text=self.SEARCH.format("c")), mock.Mock(text=self.VARIANTS)]
@@ -432,7 +433,7 @@ class UpcTest(unittest.TestCase):
         self.assertIsNone(e)
         self.assertEqual(r["sku"], "REV-21-2110")
 
-    @mock.patch("tools.requests.post", side_effect=requests.Timeout("slow"))
+    @mock.patch("netguard.http_post", side_effect=requests.Timeout("slow"))
     @mock.patch("tools._fetch")
     def test_all_options_failing_is_an_error_not_a_miss(self, fetch, post):
         fetch.side_effect = [mock.Mock(text=self.SEARCH.format("c")), mock.Mock(text=self.VARIANTS)]
@@ -441,7 +442,7 @@ class UpcTest(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
         self.assertIn("slow", e)
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     @mock.patch("tools._fetch")
     def test_option_page_never_falls_back_to_the_base_product(self, fetch, post):
         # Page UPC matches the default variant, but its SKU isn't in the JSON-LD (numeric id)
@@ -478,7 +479,7 @@ class UpcTest(unittest.TestCase):
         self.assertEqual(pa('<script>var BCData = {"product_attributes": []};</script>'), {})
         self.assertEqual(pa('<script>var BCData = {"product_attributes":{"upc":"1"}};</script>'), {"upc": "1"})
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     @mock.patch("tools._fetch")
     def test_spent_budget_stops_option_probing(self, fetch, post):
         now = [0]
@@ -510,7 +511,7 @@ class UpcTest(unittest.TestCase):
         self.assertIn("budget", e)
         self.assertNotIn("not found", e)
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_option_post_refuses_redirects(self, post):
         post.return_value = _resp(302)
         with self.assertRaises(FetchError):
@@ -521,13 +522,8 @@ class UpcTest(unittest.TestCase):
         for bad in (0, -1, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 UpcTool([], budget=bad)
-        for env, want in (("", UpcTool.DEFAULT_BUDGET), ("12.5", 12.5)):
-            with mock.patch.dict("os.environ", {"PART_FINDER_UPC_BUDGET": env}):
-                self.assertEqual(UpcTool([])._budget, want)
-        for env in ("abc", "0", "nan"):
-            with mock.patch.dict("os.environ", {"PART_FINDER_UPC_BUDGET": env}), \
-                    self.assertRaises(ValueError):
-                UpcTool([])
+        self.assertEqual(UpcTool([])._budget, UpcTool.DEFAULT_BUDGET)
+        self.assertEqual(UpcTool([], budget=12.5)._budget, 12.5)
 
     def test_upc_tool_reports_failure_over_miss(self):
         a, b = mock.Mock(), mock.Mock()
@@ -588,8 +584,8 @@ class BigCommerceVariantEdgeTest(unittest.TestCase):
 
     @staticmethod
     def _page(*labels):
-        radios = "".join(f'<label data-product-attribute-value="{i}" for="attribute_radio_9_{i}">{l}</label>'
-                         for i, l in enumerate(labels, 1))
+        radios = "".join(f'<label data-product-attribute-value="{i}" for="attribute_radio_9_{i}">{label}</label>'
+                         for i, label in enumerate(labels, 1))
         return ('<h1>Shafts</h1><input name="product_id" value="675">' + radios +
                 '<script type="application/ld+json">{"@type":"Product","name":"Shafts","sku":675,'
                 '"offers":{"price":"5","url":"u"}}</script>')
@@ -601,13 +597,13 @@ class BigCommerceVariantEdgeTest(unittest.TestCase):
     def _tool(self):
         return BigCommerceSearchTool("https://r.com")
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_sku_first_label(self, post):
         post.return_value = self._api("REV-21-2809")
         page = self._page("(REV-21-2809) 1/2in Rounded Hex Shaft - 1.0in")
         self.assertEqual(self._tool()._variants(self.URL, page, "REV-21-2809")[0]["sku"], "REV-21-2809")
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_multipack_label_matches_base_sku_only_without_exact(self, post):
         post.side_effect = [self._api("REV-21-2003-PK10"), self._api("REV-21-2003-PK50")]
         page = self._page("(REV-21-2003-PK10) Spacer - 10 Pack", "(REV-21-2003-PK50) Spacer - 50 Pack")
@@ -615,7 +611,7 @@ class BigCommerceVariantEdgeTest(unittest.TestCase):
         self.assertEqual(len(v), 2)
         self.assertEqual(post.call_count, 2)
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_empty_api_answers_are_not_variants(self, post):
         page = self._page("Kit (REV-21-2108)")
         for body in ({"data": {"sku": None, "instock": True, "price": {"without_tax": {"value": 8}}}},
@@ -624,12 +620,12 @@ class BigCommerceVariantEdgeTest(unittest.TestCase):
             post.return_value = _resp(200, body)
             self.assertEqual(self._tool()._variants(self.URL, page, "REV-21-2108"), [])
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_labels_without_sku_are_not_queried(self, post):
         self._tool()._variants(self.URL, self._page("Plain option"))
         post.assert_not_called()
 
-    @mock.patch("tools.requests.post", side_effect=requests.Timeout("slow"))
+    @mock.patch("netguard.http_post", side_effect=requests.Timeout("slow"))
     @mock.patch("tools._fetch")
     def test_search_url_falls_back_to_json_ld_when_post_fails(self, fetch, post):
         fetch.return_value = mock.Mock(text=self._page("Kit (REV-21-2108)"))
@@ -637,7 +633,7 @@ class BigCommerceVariantEdgeTest(unittest.TestCase):
         self.assertIsNone(e)
         self.assertEqual(r[0]["sku"], 675)
 
-    @mock.patch("tools.requests.post", side_effect=requests.Timeout("slow"))
+    @mock.patch("netguard.http_post", side_effect=requests.Timeout("slow"))
     def test_post_failure_propagates_for_sku_lookup(self, post):
         with self.assertRaises(requests.Timeout):
             self._tool()._variants(self.URL, self._page("Kit (REV-21-2108)"), "REV-21-2108")
@@ -650,7 +646,7 @@ class BigCommerceDirectPageTest(unittest.TestCase):
              '<script type="application/ld+json">{"@type":"Product","name":"SPARK MAX","sku":"REV-11-2158",'
              '"offers":{"price":"100","url":"u"}}</script>')
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     @mock.patch("tools._fetch")
     def test_search_url_ignores_addon_options_when_json_ld_has_real_sku(self, fetch, post):
         fetch.return_value = mock.Mock(text=self.ADDON)
@@ -684,8 +680,8 @@ class BigCommerceReviewFollowUpTest(unittest.TestCase):
 
     @staticmethod
     def _page(ld_sku, *labels):
-        radios = "".join(f'<label data-product-attribute-value="{i}" for="attribute_radio_9_{i}">{l}</label>'
-                         for i, l in enumerate(labels, 1))
+        radios = "".join(f'<label data-product-attribute-value="{i}" for="attribute_radio_9_{i}">{label}</label>'
+                         for i, label in enumerate(labels, 1))
         sku = f'"sku":"{ld_sku}",' if ld_sku is not None else ""
         return ('<h1>P</h1><input name="product_id" value="7">' + radios +
                 '<script type="application/ld+json">{"@type":"Product","name":"P",' + sku +
@@ -698,7 +694,7 @@ class BigCommerceReviewFollowUpTest(unittest.TestCase):
     def _tool(self):
         return BigCommerceSearchTool("https://r.com")
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     @mock.patch("tools._fetch")
     def test_json_ld_sku_that_is_an_option_means_variants(self, fetch, post):
         # JSON-LD only shows the default variant (REV /1in-extrusion/): list every option.
@@ -707,7 +703,7 @@ class BigCommerceReviewFollowUpTest(unittest.TestCase):
         r, e = self._tool().search_url(self.URL)
         self.assertEqual([v["sku"] for v in r], ["REV-21-1000", "REV-21-1404"])
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     @mock.patch("tools._fetch")
     def test_missing_json_ld_sku_still_queries_options(self, fetch, post):
         fetch.return_value = mock.Mock(text=self._page(None, "Kit (REV-21-2108)"))
@@ -747,7 +743,7 @@ class MappedLookupFailureTest(unittest.TestCase):
         post.return_value = _resp(200, {"data": {"search": {"nodes": [_node("h", ["AM-2"])]}}})
 
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_transient_errors_keep_mapping(self, post, fetch):
         # Search finds nothing, so a surviving entry proves it was never deleted
         # (a successful search would re-store it and hide the bug).
@@ -758,7 +754,7 @@ class MappedLookupFailureTest(unittest.TestCase):
             self.assertEqual(self.map.get("https://s.com", "AM-2"), self.URL)
 
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_410_drops_mapping(self, post, fetch):
         post.return_value = _resp(200, {"data": {"search": {"nodes": []}}})
         fetch.side_effect = _http_error(410)
@@ -774,7 +770,7 @@ class MappedLookupFailureTest(unittest.TestCase):
         self.assertEqual(m.get("https://g.com", "1000-0001-0001"), "https://g.com/p/")
 
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_broken_cache_does_not_break_lookup(self, post, fetch):
         class Broken(MemoryCache):
             def get(self, *a, **k):
@@ -800,7 +796,8 @@ class MappedLookupFailureTest(unittest.TestCase):
 
 class FileCacheRobustnessTest(unittest.TestCase):
     def setUp(self):
-        import tempfile, os
+        import os
+        import tempfile
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.path = os.path.join(self.dir.name, "c.json")
@@ -872,7 +869,7 @@ class StaleOnEmptyPageTest(unittest.TestCase):
         self.assertIsNone(m.get("https://g.com", "1000-0001-0001"))
 
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_shopify_non_json_page_keeps_mapping(self, post, fetch):
         m = UrlMap(MemoryCache(), ttl=None)
         m.set("https://s.com", "AM-2", "https://s.com/products/h")
@@ -884,7 +881,7 @@ class StaleOnEmptyPageTest(unittest.TestCase):
 
 class MappedResultConsistencyTest(unittest.TestCase):
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_mapped_result_equals_searched_result(self, post, fetch):
         post.return_value = _resp(200, {"data": {"search": {"nodes": [{
             "handle": "h", "title": "T", "variants": {
@@ -902,7 +899,7 @@ class MappedResultConsistencyTest(unittest.TestCase):
 
 class WcpFallbackMapTest(unittest.TestCase):
     @mock.patch("parsers._fetch")
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_wcp_fallback_is_mapped(self, post, fetch):
         cache = MemoryCache()
         rules = build_rules(cache, ttl=None, map_ttl=None)
@@ -928,12 +925,8 @@ class CacheFlagsTest(unittest.TestCase):
         self.assertEqual(ttl, 600)
         self.assertEqual(map_ttl, 7 * 86400)
 
-    def test_serve_defaults_to_memory_cache(self):
-        cache, _, _ = main._make_cache(self._args(), default_memory=True)
-        self.assertIsInstance(cache, MemoryCache)
-
-    def test_no_cache_wins_over_serve_default(self):
-        cache, _, _ = main._make_cache(self._args(no_cache=True), default_memory=True)
+    def test_no_cache_wins_over_cache_file(self):
+        cache, _, _ = main._make_cache(self._args(no_cache=True))
         self.assertIsNone(cache)
 
     def test_zero_ttl_means_never_expire(self):
@@ -993,8 +986,7 @@ class RetryAfterTest(unittest.TestCase):
         tool = CachedTool(ShopifyHandleTool("https://s.com"), MemoryCache(), miss_ttl=600)
         _, e = tool.search_url("https://s.com/products/p")
         self.assertIn("Retry-After: 60", e)
-        from server import _public_error
-        self.assertEqual(_public_error(e), "upstream error")
+        self.assertEqual(error_kind(e), "unavailable")
 
 
 def _sf_product(title, variants, has_next=False, cursor=None):
@@ -1011,7 +1003,7 @@ class StorefrontProductTest(unittest.TestCase):
     MK5N = _sf_product("MK5n", [(11, None, "Kraken", True, "395.0"), (22, None, "NEO", False, "400.0")])
 
     @mock.patch("parsers._fetch")
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_uses_storefront_api_and_skips_js(self, post, fetch):
         post.return_value = _resp(200, self.MK5N)
         out = parse_shopify_rest("https://s.com/products/mk5n")
@@ -1028,7 +1020,7 @@ class StorefrontProductTest(unittest.TestCase):
              "url": "https://s.com/products/mk5n?variant=22"},
         ])
 
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_variant_param_and_collection_path(self, post):
         post.return_value = _resp(200, self.MK5N)
         out = parse_shopify_rest("https://s.com/collections/swerve/products/mk5n.js?variant=22")
@@ -1037,17 +1029,16 @@ class StorefrontProductTest(unittest.TestCase):
         self.assertEqual(out[0]["url"], "https://s.com/collections/swerve/products/mk5n?variant=22")
 
     @mock.patch("parsers._fetch")
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_unknown_handle_is_final(self, post, fetch):
         post.return_value = _resp(200, {"data": {"product": None}})
         with self.assertRaises(parsers.NoProductError) as ctx:
             parse_shopify_rest("https://s.com/products/nope")
         fetch.assert_not_called()
-        from server import _public_error
-        self.assertEqual(_public_error(str(ctx.exception)), "not found")
+        self.assertEqual(error_kind(describe(ctx.exception)), "not_found")
 
     @mock.patch("parsers._fetch")
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_api_failure_falls_back_to_js(self, post, fetch):
         fetch.return_value.json.return_value = {"title": "Bits", "variants": [
             {"id": 5, "sku": "WCP-1", "title": "Default Title", "price": 999, "available": True}]}
@@ -1058,21 +1049,21 @@ class StorefrontProductTest(unittest.TestCase):
             self.assertEqual(out[0]["source"], "shopify_rest")
             self.assertEqual(out[0]["price"], "9.99")
 
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_http_url_queries_https_api(self, post):
         post.return_value = _resp(200, self.MK5N)
         out = parse_shopify_rest("http://s.com/products/mk5n?variant=11")
         self.assertTrue(post.call_args.args[0].startswith("https://s.com/api/"))
         self.assertEqual(out[0]["url"], "http://s.com/products/mk5n?variant=11")
 
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_percent_encoded_handle_is_decoded(self, post):
         post.return_value = _resp(200, self.MK5N)
         parse_shopify_rest("https://s.com/products/mk%35n")
         self.assertEqual(post.call_args.kwargs["json"]["variables"]["handle"], "mk5n")
 
     @mock.patch("parsers._fetch")
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_trailing_slash(self, post, fetch):
         post.return_value = _resp(200, self.MK5N)
         out = parse_shopify_rest("https://s.com/products/mk5n/")
@@ -1085,7 +1076,7 @@ class StorefrontProductTest(unittest.TestCase):
         fetch.assert_called_once_with("https://s.com/products/mk5n.js")
 
     @mock.patch("parsers._fetch")
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_api_429_shows_retry_after_and_warns(self, post, fetch):
         r = _resp(429)
         r.headers = {"Retry-After": "30"}
@@ -1096,7 +1087,7 @@ class StorefrontProductTest(unittest.TestCase):
         self.assertIn("Storefront API failed", logs.output[0])
         self.assertIn("(Retry-After: 30)", logs.output[0])
 
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_paginates_variants(self, post):
         post.side_effect = [
             _resp(200, _sf_product("Big", [(1, "A", "a", True, "1")], has_next=True, cursor="c1")),
@@ -1107,14 +1098,14 @@ class StorefrontProductTest(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["json"]["variables"]["after"], "c1")
 
     @mock.patch("parsers._fetch")
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_non_product_url_goes_straight_to_js(self, post, fetch):
         fetch.return_value.json.return_value = {"title": "X", "variants": [
             {"id": 1, "sku": "", "title": "Default Title", "price": 100, "available": True}]}
         parse_shopify_rest("https://s.com/some/page")
         post.assert_not_called()
 
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_sds_url_end_to_end(self, post):
         post.return_value = _resp(200, _sf_product("MK5n Swerve Module", [
             (50697776496941, None, "Kraken X60 / Molded Spike Grip / Unassembled", True, "395.0"),
@@ -1126,7 +1117,7 @@ class StorefrontProductTest(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual([(r["price"], r["source"]) for r in out], [("395.00", "shopify_rest")])
 
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_ctre_url_end_to_end(self, post):
         post.return_value = _resp(200, _sf_product("Pneumatic Control Module (PCM)", [
             (1, "14-806777", "Default Title", True, "93.49")]))
@@ -1138,7 +1129,7 @@ class StorefrontProductTest(unittest.TestCase):
         self.assertEqual([(r["sku"], r["price"]) for r in out], [("14-806777", "93.49")])
         self.assertTrue(post.call_args.args[0].startswith("https://store.ctr-electronics.com/api/"))
 
-    @mock.patch("parsers.requests.post")
+    @mock.patch("netguard.http_post")
     def test_ctre_sku_end_to_end(self, post):
         post.return_value = _resp(200, {"data": {"search": {"nodes": [
             _node("pneumatic-control-module", ["14-806777"])]}}})

@@ -1,7 +1,6 @@
 import json
 import logging
 import math
-import os
 import re
 import threading
 import time
@@ -11,6 +10,7 @@ from urllib.parse import urlparse, urlunparse
 from bs4 import BeautifulSoup
 
 from cache import ResultCache, UrlMap
+import netguard
 from parsers import (
     HEADERS, MAX_BODY_BYTES, FetchError, _check_url, NoProductError, _fetch, read_capped, safe_get, parse_shopify_rest, parse_json_ld,
     format_price, variant_name, variant_id, storefront_graphql, STOREFRONT_API_VERSION,
@@ -69,7 +69,7 @@ class SearchTool(ABC):
             r = _fetch(url)
             return parse_json_ld(url, r.text), None
         except Exception as e:
-            return None, str(e)
+            return None, describe(e)
 
 
 def normalize_url(url: str) -> str:
@@ -85,6 +85,37 @@ def is_miss(error: str | None) -> bool:
     """Whether a tool's error means the item isn't there (vs. a fetch/upstream failure)."""
     low = (error or "").lower()
     return any(s in low for s in ("not found", "no variants", "no json-ld", "mismatch"))
+
+
+class ErrorText(str):
+    """A tool's error message that also says what kind of failure it was (``kind``:
+    "not_found", "timeout", "unavailable", or None when the exception type says nothing)."""
+    kind: str | None = None
+
+    def __new__(cls, text: str, kind: str | None = None):
+        self = super().__new__(cls, text)
+        self.kind = kind
+        return self
+
+
+def describe(e: Exception) -> ErrorText:
+    """The error string for a failed fetch, classified by exception type."""
+    if isinstance(e, (requests.Timeout, TimeoutError, UpcBudgetExceeded)):
+        kind = "timeout"
+    elif isinstance(e, NoProductError):
+        kind = "not_found"
+    elif isinstance(e, requests.HTTPError):
+        kind = "not_found" if getattr(e.response, "status_code", None) in (404, 410) else "unavailable"
+    elif isinstance(e, (requests.RequestException, FetchError)):
+        kind = "unavailable"
+    else:
+        kind = None
+    return ErrorText(str(e), kind)
+
+
+def error_kind(error: str | None) -> str:
+    """"not_found", "timeout" or "unavailable" for a tool's error string."""
+    return getattr(error, "kind", None) or ("not_found" if is_miss(error) else "unavailable")
 
 
 class CachedTool(SearchTool):
@@ -158,7 +189,7 @@ class GenericUrlTool(SearchTool):
         try:
             r = _fetch(url)
         except Exception as e:
-            return None, str(e)
+            return None, describe(e)
         html = r.text
         if "cdn.shopify.com" in html or "window.Shopify" in html:
             try:
@@ -172,7 +203,7 @@ class GenericUrlTool(SearchTool):
             log.debug("%s: JSON-LD hit for %s", self.name, url)
             return results, None
         except Exception as e:
-            return None, str(e)
+            return None, describe(e)
 
 
 class ShopifyHandleTool(SearchTool):
@@ -209,7 +240,7 @@ class ShopifyHandleTool(SearchTool):
             log.debug("%s: product hit for %s", self.name, url)
             return results, None
         except Exception as e:
-            return None, str(e)
+            return None, describe(e)
 
 
 class ShopifyStorefrontTool(SearchTool):
@@ -339,7 +370,7 @@ class ShopifyStorefrontTool(SearchTool):
             if self._fallback:
                 log.debug("%s: falling back to %s", self.name, self._fallback.name)
                 return self._fallback.search_url(url)
-            return None, str(e)
+            return None, describe(e)
 
 
 class ShopifyCatalogTool(SearchTool):
@@ -453,7 +484,7 @@ class ShopifyCatalogTool(SearchTool):
         try:
             self._ensure()
         except Exception as e:
-            return None, str(e)
+            return None, describe(e)
         result = self._catalog.get(sku.upper())
         if not result:
             return None, f"SKU {sku} not found in catalog of {self.base}"
@@ -478,7 +509,7 @@ class ShopifyCatalogTool(SearchTool):
             log.debug("%s: JSON-LD hit for %s", self.name, url)
             return results, None
         except Exception as e:
-            return None, str(e)
+            return None, describe(e)
 
 
 class JsonLdHandleTool(SearchTool):
@@ -501,7 +532,7 @@ class JsonLdHandleTool(SearchTool):
             log.debug("%s: JSON-LD hit for %s at %s", self.name, sku, url)
             return match, None
         except Exception as e:
-            return None, str(e)
+            return None, describe(e)
 
 
 class BigCommerceSearchTool(SearchTool):
@@ -563,7 +594,7 @@ class BigCommerceSearchTool(SearchTool):
     def _variant(self, url, pid, name, attr, value, label, upc=None):
         endpoint = f"{self.base}/remote/v1/product-attributes/{pid}"
         _check_url(endpoint)
-        r = requests.post(endpoint, headers=HEADERS, timeout=10, allow_redirects=False, stream=True,
+        r = netguard.http_post(endpoint, headers=HEADERS, timeout=10, allow_redirects=False, stream=True,
                           data={"action": "add", "product_id": pid, "qty[]": 1,
                                 f"attribute[{attr}]": value})
         if 300 <= r.status_code < 400:
@@ -707,7 +738,7 @@ class BigCommerceSearchTool(SearchTool):
                 raise NoProductError("No JSON-LD Product found")
             return results, None
         except Exception as e:
-            return None, str(e)
+            return None, describe(e)
 
     def search(self, sku):
         direct = self._url_fn(sku) if self._url_fn else None
@@ -720,7 +751,7 @@ class BigCommerceSearchTool(SearchTool):
         try:
             check_deadline(deadline)
         except UpcBudgetExceeded as e:
-            return None, str(e)
+            return None, describe(e)
         return self._find(upc, "UPC", f"UPC:{upc}",
                           lambda url: self._product_by_upc(url, upc, deadline), deadline=deadline)
 
@@ -747,7 +778,7 @@ class BigCommerceSearchTool(SearchTool):
             check_deadline(deadline)
             r = _fetch(f"{self.base}/search.php?search_query={query}")
         except Exception as e:
-            return None, str(e)
+            return None, describe(e)
 
         # goBILDA links the card itself; REV links the figure inside it.
         cards = BeautifulSoup(r.text, "html.parser").select("li.product a.card, li.product .card-figure a[href]")
@@ -765,7 +796,7 @@ class BigCommerceSearchTool(SearchTool):
             try:
                 match = product_match(product_url)
             except UpcBudgetExceeded as e:
-                return None, str(e)
+                return None, describe(e)
             except Exception as e:
                 err = str(e)
                 continue
@@ -814,7 +845,7 @@ class UpcTool(SearchTool):
     instead, since the product may be on that store.
 
     One lookup may probe several candidate pages and every option on them, so it gets a
-    time budget (``budget`` seconds, env PART_FINDER_UPC_BUDGET, default 30). Once it is
+    time budget (``budget`` seconds, default 30; the server sets it from UPC_BUDGET). Once it is
     spent no new request starts; a request already in flight still runs to its own timeout.
     """
 
@@ -823,11 +854,7 @@ class UpcTool(SearchTool):
     def __init__(self, stores, budget: float | None = None):
         self._stores = list(stores)
         if budget is None:
-            raw = os.environ.get("PART_FINDER_UPC_BUDGET", "")
-            try:
-                budget = float(raw) if raw.strip() else self.DEFAULT_BUDGET
-            except ValueError:
-                raise ValueError(f"PART_FINDER_UPC_BUDGET must be a number of seconds, got {raw!r}") from None
+            budget = self.DEFAULT_BUDGET
         if not math.isfinite(budget) or budget <= 0:
             raise ValueError(f"UPC lookup budget must be a positive number of seconds, got {budget!r}")
         self._budget = budget
@@ -839,7 +866,7 @@ class UpcTool(SearchTool):
     def search(self, code):
         upc = normalize_upc(code)
         deadline = time.monotonic() + self._budget
-        failures = []
+        failures, kinds = [], []
         for store in self._stores:
             result, err = store.search_upc(upc, deadline)
             if result:
@@ -847,8 +874,10 @@ class UpcTool(SearchTool):
                 return result, None
             if err and not is_miss(err):
                 failures.append(f"{store.name}: {err}")
+                kinds.append(error_kind(err))
         if failures:
-            return None, "; ".join(failures)
+            all_timeouts = all(k == "timeout" for k in kinds)
+            return None, ErrorText("; ".join(failures), "timeout" if all_timeouts else "unavailable")
         return None, f"UPC {upc} not found"
 
     def search_url(self, url):
