@@ -14,10 +14,10 @@ from typing import NoReturn
 import uvicorn
 
 import logging_setup
-from cache import FileCache, MemoryCache
 from config import Settings
 from ops import OpsState, create_ops_app
 from server import create_app
+from store import StoreError, open_store
 
 log = logging.getLogger("part_finder")
 
@@ -51,10 +51,6 @@ def _config(app, settings: Settings) -> uvicorn.Config:
         app, log_config=None, access_log=False, server_header=False,
         timeout_keep_alive=IDLE_TIMEOUT, timeout_graceful_shutdown=max(1, int(settings.shutdown_timeout)),
     )
-
-
-def make_cache(settings: Settings):
-    return FileCache(settings.cache_file) if settings.cache_file else MemoryCache(settings.cache_max_entries)
 
 
 async def _run(settings: Settings, api: _Server, api_sock, ops: _Server | None, ops_sock, state: OpsState):
@@ -118,9 +114,14 @@ def run(settings: Settings) -> int:
             return 1
 
     try:
+        store = open_store(settings.store_url, settings.cache_max_entries)
+    except StoreError as e:
+        log.error("%s", e)
+        return 1
+    try:
         app = create_app(
-            cache=make_cache(settings), ttl=settings.cache_ttl, map_ttl=settings.cache_map_ttl,
-            api_key=settings.api_key, max_batch=settings.max_batch, upc_budget=settings.upc_budget,
+            store=store, ttl=settings.cache_ttl, map_ttl=settings.cache_map_ttl,
+            max_stale=settings.cache_max_stale, api_key=settings.api_key, max_batch=settings.max_batch, upc_budget=settings.upc_budget,
             app_version=settings.app_version, app_commit=settings.app_commit,
         )
     except Exception:
@@ -143,6 +144,7 @@ def run(settings: Settings) -> int:
     except Exception:
         log.exception("server failed")
         return 1
+    store.close()
     log.info("stopped")
     return code
 

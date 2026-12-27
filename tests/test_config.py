@@ -36,16 +36,18 @@ class LoadTest(unittest.TestCase):
         self.assertEqual((s.log_level, s.shutdown_timeout, s.max_batch, s.upc_budget), ("info", 30.0, 50, 30.0))
         self.assertEqual((s.cache_ttl, s.cache_map_ttl, s.cache_max_entries), (600.0, 7 * 86400.0, 10_000))
         self.assertIsNone(s.api_key)
-        self.assertIsNone(s.cache_file)
+        self.assertIsNone(s.store_url)
+        self.assertEqual(s.cache_max_stale, 7 * 86400.0)
 
     def test_values(self):
         s = load({"LISTEN_ADDR": ":9000", "METRICS_LISTEN_ADDR": "off", "LOG_LEVEL": "DEBUG", "SHUTDOWN_TIMEOUT": "45s",
                   "API_KEY": "k", "MAX_BATCH": "7", "UPC_BUDGET": "12s", "CACHE_MAX_ENTRIES": "5",
-                  "CACHE_FILE": "/tmp/c.json", "CACHE_TTL": "1h", "CACHE_MAP_TTL": "0", "APP_VERSION": "1.0.0"})
+                  "STORE_URL": "sqlite:///tmp/c.db", "CACHE_MAX_STALE": "off", "CACHE_TTL": "1h", "CACHE_MAP_TTL": "0", "APP_VERSION": "1.0.0"})
         self.assertEqual(s.listen_port, 9000)
         self.assertIsNone(s.metrics_port)
         self.assertEqual((s.log_level, s.shutdown_timeout, s.api_key, s.max_batch), ("debug", 45.0, "k", 7))
-        self.assertEqual((s.upc_budget, s.cache_max_entries, s.cache_file), (12.0, 5, "/tmp/c.json"))
+        self.assertEqual((s.upc_budget, s.cache_max_entries, s.store_url), (12.0, 5, "sqlite:///tmp/c.db"))
+        self.assertIsNone(s.cache_max_stale)
         self.assertEqual((s.cache_ttl, s.cache_map_ttl, s.app_version), (3600.0, None, "1.0.0"))  # 0 = never expires
 
     def test_empty_string_is_unset(self):
@@ -72,6 +74,12 @@ class LoadTest(unittest.TestCase):
         for old, new in config.RENAMED.items():
             self.assertIn(f"{old} is no longer read; use {new}", text)
 
+    def test_cache_file_is_refused_by_serve_only(self):
+        with self.assertRaises(ConfigError) as ctx:
+            load({"CACHE_FILE": "/data/c.json"})
+        self.assertIn("use STORE_URL instead", str(ctx.exception))
+        config.load_pipe_upc_budget({"CACHE_FILE": "/data/c.json"})
+
     def test_kubernetes_service_variables_are_not_old_names(self):
         # Injected into every pod in the namespace of a Service named part-finder.
         env = {"PART_FINDER_SERVICE_HOST": "10.0.0.1", "PART_FINDER_SERVICE_PORT": "8080",
@@ -82,6 +90,13 @@ class LoadTest(unittest.TestCase):
     def test_old_api_key_never_silently_ignored(self):
         with self.assertRaises(ConfigError):
             load({"PART_FINDER_API_KEY": "k"})
+
+    def test_bad_store_url_is_reported_without_quoting_it(self):
+        for bad in ("mongodb://user:hunter2@db/x", "/data/c.db", "sqlite://", "sqlite:///", "sqlite://data/c.db"):
+            with self.subTest(bad), self.assertRaises(ConfigError) as ctx:
+                load({"STORE_URL": bad})
+            self.assertIn("STORE_URL", str(ctx.exception))
+            self.assertNotIn("hunter2", str(ctx.exception))
 
     def test_ports_must_differ(self):
         with self.assertRaises(ConfigError):

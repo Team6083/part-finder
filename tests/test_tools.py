@@ -10,11 +10,12 @@ import tempfile
 
 import main
 import parsers
-from cache import MemoryCache, FileCache, UrlMap
+from cache import FileCache, UrlMap
+from store import MemoryStore
 from rules import build_rules, resolve
 from parsers import FetchError, format_cents, parse_shopify_rest
 from tools import (
-    CachedTool, ShopifyCatalogTool, ShopifyStorefrontTool, ShopifyHandleTool, BigCommerceSearchTool,
+    CachedTool, ShopifyStorefrontTool, ShopifyHandleTool, BigCommerceSearchTool,
     UpcTool, describe, error_kind, normalize_upc, same_upc,
 )
 
@@ -119,7 +120,7 @@ class ShopifyVariantUrlTest(unittest.TestCase):
     @mock.patch("parsers._fetch")
     @mock.patch("netguard.http_post")
     def test_mapped_sku_url_matches_fresh_search(self, post, fetch):
-        url_map = UrlMap(MemoryCache(), None)
+        url_map = UrlMap(MemoryStore(), None)
         url_map.set("https://s.com", "AM-2", "https://s.com/products/gear")
         fetch.return_value.json.return_value = {"title": "Gear", "variants": [
             {"id": 1, "sku": "am-1", "title": "A", "price": 100, "available": True},
@@ -129,44 +130,11 @@ class ShopifyVariantUrlTest(unittest.TestCase):
         self.assertEqual(r["url"], "https://s.com/products/gear")
 
     def test_sds_routing(self):
-        rules = build_rules(MemoryCache())
+        rules = build_rules(MemoryStore())
         fn, q = resolve("https://www.swervedrivespecialties.com/products/mk5n-swerve-module?variant=1",
                         rules, allow_generic=False)
         self.assertIn("swervedrivespecialties.com", fn.__self__.name)
         self.assertTrue(q.endswith("?variant=1"))
-
-
-class CatalogRetryTest(unittest.TestCase):
-    def setUp(self):
-        self.tool = ShopifyCatalogTool("https://s.com")
-        p = mock.patch("tools.time.sleep")
-        p.start()
-        self.addCleanup(p.stop)
-
-    @mock.patch("netguard.http_get")
-    def test_retries_then_succeeds(self, get):
-        get.side_effect = [
-            _resp(200, _page("a", "A-1")),
-            _resp(429),
-            _resp(200, json_error=True),
-            _resp(200, {"products": []}),
-        ]
-        self.tool._build()
-        self.assertIn("A-1", self.tool._catalog)
-        self.assertEqual(get.call_count, 4)
-
-    @mock.patch("netguard.http_get")
-    def test_failure_does_not_store_partial_catalog(self, get):
-        get.side_effect = [_resp(200, _page("a", "A-1"))] + [_resp(429)] * 3
-        result, error = self.tool.search("A-1")
-        self.assertIsNone(result)
-        self.assertIn("failed after", error)
-        self.assertIsNone(self.tool._catalog)
-
-        self.tool._failed_at -= ShopifyCatalogTool.COOLDOWN  # cooldown elapsed
-        get.side_effect = [_resp(200, _page("a", "A-1")), _resp(200, {"products": []})]
-        result, error = self.tool.search("A-1")
-        self.assertEqual(result["sku"], "A-1")
 
 
 def _node(handle, skus, has_next=False):
@@ -201,12 +169,16 @@ class StorefrontTest(unittest.TestCase):
         self.assertEqual(r, {"sku": "AM-2"})
 
     @mock.patch("netguard.http_post")
-    def test_graphql_errors_use_fallback(self, post):
-        post.return_value = _resp(200, {"errors": [{"message": "boom"}]})
+    def test_api_failure_does_not_use_fallback(self, post):
+        # The catalog is read through the same API; crawling it now would only add load.
         fb = mock.Mock()
-        fb.search.return_value = (None, "nope")
-        r, e = ShopifyStorefrontTool("https://s.com", fallback=fb).search("AM-2")
-        fb.search.assert_called_once_with("AM-2")
+        for answer, kind in ((_resp(200, {"errors": [{"message": "field not found"}]}), "unavailable"),
+                             (_resp(429), "unavailable"), (requests.Timeout("slow"), "timeout")):
+            post.side_effect = [answer]
+            r, e = ShopifyStorefrontTool("https://s.com", fallback=fb).search("AM-2")
+            self.assertIsNone(r)
+            self.assertEqual(error_kind(e), kind)
+        fb.search.assert_not_called()
 
     @mock.patch("netguard.http_post")
     def test_paginates_variants(self, post):
@@ -220,13 +192,13 @@ class StorefrontTest(unittest.TestCase):
 
 class UrlMapTest(unittest.TestCase):
     def test_roundtrip_delete_and_ttl(self):
-        m = UrlMap(MemoryCache(), ttl=100)
+        m = UrlMap(MemoryStore(), ttl=100)
         m.set("s", "am-1", "https://s.com/products/a")
         self.assertEqual(m.get("s", "AM-1"), "https://s.com/products/a")
         m.delete("s", "am-1")
         self.assertIsNone(m.get("s", "am-1"))
         m.set("s", "am-1", "https://s.com/products/a")
-        with mock.patch("cache.time.time", return_value=10**10):
+        with mock.patch("time.time", return_value=10**10):
             self.assertIsNone(m.get("s", "am-1"))
 
     def test_file_cache_delete(self):
@@ -245,7 +217,7 @@ class StorefrontUrlMapTest(unittest.TestCase):
     _node = staticmethod(_node)
 
     def setUp(self):
-        self.map = UrlMap(MemoryCache(), ttl=None)
+        self.map = UrlMap(MemoryStore(), ttl=None)
         self.tool = ShopifyStorefrontTool("https://s.com", url_map=self.map)
 
     def _js(self, sku):
@@ -294,7 +266,7 @@ class BigCommerceUrlMapTest(unittest.TestCase):
 
     @mock.patch("tools._fetch")
     def test_mapped_lookup_skips_search_page(self, fetch):
-        m = UrlMap(MemoryCache(), ttl=None)
+        m = UrlMap(MemoryStore(), ttl=None)
         tool = BigCommerceSearchTool("https://g.com", url_map=m)
         fetch.side_effect = [mock.Mock(text=self.SEARCH), mock.Mock(text=self.LD)]
         tool.search("1000-0001-0001")
@@ -404,7 +376,7 @@ class UpcTest(unittest.TestCase):
 
     @mock.patch("tools._fetch")
     def test_url_map_keyed_by_upc(self, fetch):
-        url_map = UrlMap(MemoryCache())
+        url_map = UrlMap(MemoryStore())
         tool = BigCommerceSearchTool("https://r.com", url_map=url_map)
         page = mock.Mock(text=self._single("REV-21-1652", "722787604379"))
         fetch.side_effect = [mock.Mock(text=self.SEARCH.format("rev-21-1652")), page, page]
@@ -544,7 +516,7 @@ class MissCacheTest(unittest.TestCase):
         inner = mock.Mock()
         inner.name = "inner"
         inner.search.side_effect = list(answers)
-        return inner, CachedTool(inner, MemoryCache(), ttl=600, miss_ttl=miss_ttl)
+        return inner, CachedTool(inner, MemoryStore(), ttl=600, miss_ttl=miss_ttl)
 
     def test_miss_is_cached(self):
         inner, tool = self._tool((None, "UPC 722787600000 not found"))
@@ -566,17 +538,14 @@ class MissCacheTest(unittest.TestCase):
 
     def test_miss_expires(self):
         inner, tool = self._tool((None, "UPC 1 not found"), ({"sku": "X"}, None))
-        with mock.patch("cache.time.time", return_value=1000):
+        with mock.patch("time.time", return_value=1000):
             tool.search("1")
-        with mock.patch("cache.time.time", return_value=1000 + 601):
+        with mock.patch("time.time", return_value=1000 + 601):
             self.assertEqual(tool.search("1"), ({"sku": "X"}, None))
 
-    def test_upc_rule_caches_misses_sku_rules_do_not(self):
-        rules = build_rules(MemoryCache())
-        upc_tool = resolve("722787604379", rules, allow_generic=False)[0].__self__
-        sku_tool = resolve("REV-21-1652", rules, allow_generic=False)[0].__self__
-        self.assertTrue(upc_tool._miss_ttl)
-        self.assertIsNone(sku_tool._miss_ttl)
+    def test_every_rule_caches_misses(self):
+        rules = build_rules(MemoryStore())
+        self.assertTrue(all(r.tool._miss_ttl for r in rules))
 
 
 class BigCommerceVariantEdgeTest(unittest.TestCase):
@@ -735,7 +704,7 @@ class MappedLookupFailureTest(unittest.TestCase):
     URL = "https://s.com/products/h"
 
     def setUp(self):
-        self.map = UrlMap(MemoryCache(), ttl=None)
+        self.map = UrlMap(MemoryStore(), ttl=None)
         self.map.set("https://s.com", "AM-2", self.URL)
         self.tool = ShopifyStorefrontTool("https://s.com", url_map=self.map)
 
@@ -763,7 +732,7 @@ class MappedLookupFailureTest(unittest.TestCase):
 
     @mock.patch("tools._fetch")
     def test_goBILDA_timeout_keeps_mapping(self, fetch):
-        m = UrlMap(MemoryCache(), ttl=None)
+        m = UrlMap(MemoryStore(), ttl=None)
         m.set("https://g.com", "1000-0001-0001", "https://g.com/p/")
         fetch.side_effect = requests.Timeout("slow")
         BigCommerceSearchTool("https://g.com", url_map=m).search("1000-0001-0001")
@@ -772,10 +741,10 @@ class MappedLookupFailureTest(unittest.TestCase):
     @mock.patch("parsers._fetch")
     @mock.patch("netguard.http_post")
     def test_broken_cache_does_not_break_lookup(self, post, fetch):
-        class Broken(MemoryCache):
-            def get(self, *a, **k):
+        class Broken(MemoryStore):
+            def get_url(self, *a, **k):
                 raise OSError("disk")
-            set = delete = get
+            put_urls = delete_url = get_url
         tool = ShopifyStorefrontTool("https://s.com", url_map=UrlMap(Broken(), ttl=None))
         self._search_hit(post)
         r, e = tool.search("AM-2")
@@ -783,10 +752,10 @@ class MappedLookupFailureTest(unittest.TestCase):
         self.assertEqual(r["sku"], "AM-2")
 
     def test_cached_tool_survives_broken_cache(self):
-        class Broken(MemoryCache):
-            def get(self, *a, **k):
+        class Broken(MemoryStore):
+            def get_products(self, *a, **k):
                 raise OSError("disk")
-            set = get
+            put_products = get_misses = put_misses = get_products
         inner = mock.Mock()
         inner.name = "inner"
         inner.search.return_value = ({"sku": "A"}, None)
@@ -862,7 +831,7 @@ class FileCachePermissionTest(unittest.TestCase):
 class StaleOnEmptyPageTest(unittest.TestCase):
     @mock.patch("tools._fetch")
     def test_goBILDA_200_without_json_ld_drops_mapping(self, fetch):
-        m = UrlMap(MemoryCache(), ttl=None)
+        m = UrlMap(MemoryStore(), ttl=None)
         m.set("https://g.com", "1000-0001-0001", "https://g.com/gone/")
         fetch.side_effect = [mock.Mock(text="<html>moved</html>"), mock.Mock(text="")]
         BigCommerceSearchTool("https://g.com", url_map=m).search("1000-0001-0001")
@@ -871,7 +840,7 @@ class StaleOnEmptyPageTest(unittest.TestCase):
     @mock.patch("parsers._fetch")
     @mock.patch("netguard.http_post")
     def test_shopify_non_json_page_keeps_mapping(self, post, fetch):
-        m = UrlMap(MemoryCache(), ttl=None)
+        m = UrlMap(MemoryStore(), ttl=None)
         m.set("https://s.com", "AM-2", "https://s.com/products/h")
         fetch.return_value.json.side_effect = requests.exceptions.JSONDecodeError("x", "", 0)
         post.return_value = _resp(200, {"data": {"search": {"nodes": []}}})
@@ -890,7 +859,7 @@ class MappedResultConsistencyTest(unittest.TestCase):
                            "availableForSale": True, "price": {"amount": "167.0"}}]}}]}}})
         fetch.return_value.json.return_value = {"title": "T", "variants": [
             {"sku": "AM-2", "title": "Default Title", "price": 16700, "available": True}]}
-        tool = ShopifyStorefrontTool("https://s.com", url_map=UrlMap(MemoryCache(), ttl=None))
+        tool = ShopifyStorefrontTool("https://s.com", url_map=UrlMap(MemoryStore(), ttl=None))
         searched, _ = tool.search("AM-2")
         mapped, _ = tool.search("AM-2")
         self.assertEqual(fetch.call_count, 1)  # second call really used the map
@@ -901,7 +870,7 @@ class WcpFallbackMapTest(unittest.TestCase):
     @mock.patch("parsers._fetch")
     @mock.patch("netguard.http_post")
     def test_wcp_fallback_is_mapped(self, post, fetch):
-        cache = MemoryCache()
+        cache = MemoryStore()
         rules = build_rules(cache, ttl=None, map_ttl=None)
         wcp = next(r.tool for r in rules if r.matches("WCP-9999", False))._tool
         fetch.side_effect = [requests.HTTPError("HTTP 404", response=mock.Mock(status_code=404))]
@@ -943,7 +912,7 @@ class CacheFlagsTest(unittest.TestCase):
 
 class TwoLayerCacheTest(unittest.TestCase):
     def test_result_expires_while_mapping_survives(self):
-        cache = MemoryCache()
+        cache = MemoryStore()
         m = UrlMap(cache, ttl=7 * 86400)
         m.set("s", "A", "https://s.com/products/a")
         inner = mock.Mock()
@@ -953,7 +922,7 @@ class TwoLayerCacheTest(unittest.TestCase):
         tool.search("A")
         tool.search("A")
         self.assertEqual(inner.search.call_count, 1)
-        with mock.patch("cache.time.time", return_value=__import__("time").time() + 3600):
+        with mock.patch("time.time", return_value=__import__("time").time() + 3600):
             tool.search("A")
             self.assertEqual(inner.search.call_count, 2)
             self.assertEqual(m.get("s", "A"), "https://s.com/products/a")
@@ -983,7 +952,7 @@ class RetryAfterTest(unittest.TestCase):
         r = _resp(429)
         r.headers = {"Retry-After": "60"}
         get.return_value = r
-        tool = CachedTool(ShopifyHandleTool("https://s.com"), MemoryCache(), miss_ttl=600)
+        tool = CachedTool(ShopifyHandleTool("https://s.com"), MemoryStore(), miss_ttl=600)
         _, e = tool.search_url("https://s.com/products/p")
         self.assertIn("Retry-After: 60", e)
         self.assertEqual(error_kind(e), "unavailable")
@@ -1110,7 +1079,7 @@ class StorefrontProductTest(unittest.TestCase):
         post.return_value = _resp(200, _sf_product("MK5n Swerve Module", [
             (50697776496941, None, "Kraken X60 / Molded Spike Grip / Unassembled", True, "395.0"),
             (50697776529709, None, "Kraken X60 / Molded Spike Grip / Preassembled", True, "455.0")]))
-        rules = build_rules(MemoryCache())
+        rules = build_rules(MemoryStore())
         fn, q = resolve("https://www.swervedrivespecialties.com/products/mk5n-swerve-module"
                         "?variant=50697776496941", rules, allow_generic=False)
         out, err = fn(q)
@@ -1121,7 +1090,7 @@ class StorefrontProductTest(unittest.TestCase):
     def test_ctre_url_end_to_end(self, post):
         post.return_value = _resp(200, _sf_product("Pneumatic Control Module (PCM)", [
             (1, "14-806777", "Default Title", True, "93.49")]))
-        rules = build_rules(MemoryCache())
+        rules = build_rules(MemoryStore())
         fn, q = resolve("https://store.ctr-electronics.com/products/pneumatic-control-module",
                         rules, allow_generic=False)
         out, err = fn(q)
@@ -1133,7 +1102,7 @@ class StorefrontProductTest(unittest.TestCase):
     def test_ctre_sku_end_to_end(self, post):
         post.return_value = _resp(200, {"data": {"search": {"nodes": [
             _node("pneumatic-control-module", ["14-806777"])]}}})
-        fn, q = resolve("14-806777", build_rules(MemoryCache()), allow_generic=False)
+        fn, q = resolve("14-806777", build_rules(MemoryStore()), allow_generic=False)
         r, err = fn(q)
         self.assertIsNone(err)
         self.assertEqual((r["sku"], r["url"]),

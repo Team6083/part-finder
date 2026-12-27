@@ -17,13 +17,30 @@ unit (`7d`); a bare number is not accepted, except `0` where the table says it i
 | `API_KEY` | unset | If set, API calls must send `X-API-Key: <value>` (constant-time compare), else 401. Unset means no authentication. Secret. |
 | `MAX_BATCH` | `50` | Maximum `queries` in one batch lookup (integer >= 1). More is a 400. |
 | `UPC_BUDGET` | `30s` | Time one UPC/EAN lookup may spend across stores before it stops starting new requests; a timeout is a 504 / `upstream_timeout`. Must be greater than zero. |
-| `CACHE_MAX_ENTRIES` | `10000` | Entries in the in-memory cache; least recently used are evicted (integer >= 1). Ignored with `CACHE_FILE`. |
-| `CACHE_FILE` | unset | Persist the result and SKU-to-URL caches in this JSON file instead of memory. One process per file. The directory must be writable (mount a volume when the root filesystem is read-only). |
+| `CACHE_MAX_ENTRIES` | `10000` | Results (and, separately, misses) kept by the in-memory store; least recently used are evicted (integer >= 1). Ignored with `STORE_URL`. |
+| `STORE_URL` | unset | Where results, URLs, catalog progress and cooldowns are kept. Unset: in memory, lost on restart. `sqlite:///absolute/path.db`: a SQLite file (see [Storage](#storage)). |
 | `CACHE_TTL` | `10m` | How long a price/stock result is served from the cache. `0` never expires. |
 | `CACHE_MAP_TTL` | `7d` | How long a SKU-to-product-URL mapping is kept. `0` never expires. |
+| `CACHE_MAX_STALE` | `7d` | When a store cannot be reached, how old an expired result may be and still be returned (with `stale: true`). `off` returns the error instead. |
 | `SHOPIFY_STOREFRONT_API_VERSION` | `2026-07` | Shopify Storefront API version, `YYYY-MM` or `unstable`. |
 | `APP_VERSION` | `dev` | Release version, set by the image build (`--build-arg`). Sent as `X-App-Version` and logged at startup. |
 | `APP_COMMIT` | `unknown` | Commit SHA, set by the image build. Sent as `X-App-Commit`. |
+
+## Storage
+
+With `STORE_URL=sqlite:///data/part-finder.db`:
+
+- Mount a volume at `/data`, writable by UID/GID 65532 (`fsGroup: 65532`). The directory must exist. SQLite also
+  writes `-wal` and `-shm` files next to the database, so use block storage, not NFS.
+- Run one replica with `strategy: Recreate`. Request spacing and cooldowns are per process, so more replicas
+  would also ask the stores for more than intended.
+- The file only holds cached data. It needs no backup and can be deleted while the service is stopped.
+  A damaged file, or one from a different schema version, stops startup with a message saying so.
+- Records too old to be used are deleted about once an hour.
+
+If the database fails while running, lookups continue without it and a warning is logged. A crawled catalog is
+then kept in memory only. If the database cannot be read either, a SKU that only the catalog knows may answer
+`upstream_unavailable` until it recovers.
 
 ## Renamed variables
 
@@ -36,7 +53,7 @@ These old names are no longer read. If one of them is set, startup fails and nam
 | `PART_FINDER_UPC_BUDGET` | `UPC_BUDGET` (now a duration: `30s`, not `30`) |
 | `PART_FINDER_CACHE_MAX_ENTRIES` | `CACHE_MAX_ENTRIES` |
 
-`serve` no longer takes flags: `--host`/`--port` became `LISTEN_ADDR`, `--cache-file` became `CACHE_FILE`,
+`serve` no longer takes flags: `--host`/`--port` became `LISTEN_ADDR`, `--cache-file` became `STORE_URL`,
 `--cache-ttl` (hours) became `CACHE_TTL`, `--map-ttl` (hours) became `CACHE_MAP_TTL`, `-v` became
 `LOG_LEVEL=debug`. `--no-cache` has no equivalent: the server always caches.
 

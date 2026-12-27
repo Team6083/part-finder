@@ -366,6 +366,19 @@ components:
           type: string
           title: Url
           default: ''
+        fetchedAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Fetchedat
+          description: When price and stock were read from the store (UTC); null on error.
+        stale:
+          type: boolean
+          title: Stale
+          description: True when the store could not be reached and this is an older answer, past its
+            normal cache time. `fetchedAt` says how old.
+          default: false
         error:
           anyOf:
           - $ref: '#/components/schemas/ItemError'

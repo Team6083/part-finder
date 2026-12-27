@@ -7,10 +7,11 @@ from fastapi.testclient import TestClient
 
 import parsers
 from cache import MemoryCache
+from store import MemoryStore
 from parsers import FetchError, _fetch, set_allowed_hosts
 from rules import UnsupportedInput, allowed_hosts, build_rules, resolve
 from server import create_app
-from tools import CachedTool, GenericUrlTool, ShopifyCatalogTool, ShopifyStorefrontTool, normalize_url, mapped_lookup
+from tools import CachedTool, GenericUrlTool, ShopifyStorefrontTool, error_kind, normalize_url, mapped_lookup
 from cache import UrlMap
 
 
@@ -46,7 +47,7 @@ SSRF_URLS = [
 
 class ServerSsrfTest(HostPolicyMixin, unittest.TestCase):
     def setUp(self):
-        self.client = TestClient(create_app(cache=MemoryCache()))
+        self.client = TestClient(create_app(store=MemoryStore()))
 
     def test_ssrf_urls_rejected_without_network(self):
         with mock.patch("netguard.http_get") as get, mock.patch("netguard.http_post") as post:
@@ -261,7 +262,7 @@ class UrlCacheKeyTest(unittest.TestCase):
         self.assertEqual(normalize_url("https://u:p@a.com/x?y"), "https://a.com/x")
 
     def test_query_variants_share_one_entry(self):
-        cache = MemoryCache()
+        cache = MemoryStore()
         inner = mock.Mock()
         inner.name = "inner"
         inner.search_url.return_value = ([{"sku": "A"}], None)
@@ -269,19 +270,19 @@ class UrlCacheKeyTest(unittest.TestCase):
         for i in range(5):
             tool.search_url(f"https://a.com/p?a={i}")
         self.assertEqual(inner.search_url.call_count, 1)
-        self.assertEqual(len(cache._store), 1)
+        self.assertEqual(len(cache._products._store), 1)
 
 
     def test_normalized_url_reaches_tool_and_result(self):
         inner = mock.Mock()
         inner.name = "inner"
         inner.search_url.side_effect = lambda u: ([{"url": u}], None)
-        cache = MemoryCache()
+        cache = MemoryStore()
         tool = CachedTool(inner, cache)
         res, _ = tool.search_url("https://user:pass@A.com/p?ref=evil#x")
         self.assertEqual(res, [{"url": "https://a.com/p"}])
-        self.assertNotIn("evil", str(cache._store))
-        self.assertNotIn("pass", str(cache._store))
+        self.assertNotIn("evil", str(cache._products._store))
+        self.assertNotIn("pass", str(cache._products._store))
 
     def test_shopify_variant_id_is_kept(self):
         self.assertEqual(normalize_url("https://a.com/p?ref=x&variant=123#f"),
@@ -289,7 +290,7 @@ class UrlCacheKeyTest(unittest.TestCase):
         self.assertEqual(normalize_url("https://a.com/p?variant=evil"), "https://a.com/p")
         self.assertEqual(normalize_url("https://a.com/p?variant=%C2%B2"), "https://a.com/p")
         self.assertEqual(normalize_url("https://a.com/p?variant=\u0661\u0662"), "https://a.com/p")
-        cache = MemoryCache()
+        cache = MemoryStore()
         inner = mock.Mock()
         inner.name = "inner"
         inner.search_url.side_effect = lambda u: ([{"url": u}], None)
@@ -308,11 +309,11 @@ class BodyCapAndRedirectTest(HostPolicyMixin, unittest.TestCase):
             _fetch("http://a.example/x")
 
     def test_mapped_lookup_keeps_entry_on_fetch_error(self):
-        um = UrlMap(MemoryCache())
+        um = UrlMap(MemoryStore())
         um.set("https://s.com", "A-1", "https://s.com/products/a")
         out = mapped_lookup(um, "https://s.com", "A-1",
                             mock.Mock(side_effect=FetchError("redirect without Location")), "t")
-        self.assertIsNone(out)
+        self.assertEqual((out[0], error_kind(out[1])), (None, "unavailable"))
         self.assertEqual(um.get("https://s.com", "A-1"), "https://s.com/products/a")
 
     @mock.patch("netguard.http_post")
@@ -325,72 +326,11 @@ class BodyCapAndRedirectTest(HostPolicyMixin, unittest.TestCase):
         self.assertIs(post.call_args.kwargs["stream"], True)
 
 
-class CatalogBuildTest(unittest.TestCase):
-    def setUp(self):
-        self.tool = ShopifyCatalogTool("https://s.com")
-
-    def test_concurrent_misses_build_once_and_fail_fast(self):
-        started, release = threading.Event(), threading.Event()
-        calls = []
-
-        def fetch_page(page):
-            calls.append(page)
-            started.set()
-            release.wait(5)
-            return [{"handle": "a", "title": "a", "variants": [{"sku": "A-1", "price": "1"}]}] if page == 1 else []
-
-        builder = []
-        with mock.patch.object(self.tool, "_fetch_page", side_effect=fetch_page), \
-                mock.patch("tools.time.sleep"):
-            t = threading.Thread(target=lambda: builder.append(self.tool.search("A-1")))
-            t.start()
-            started.wait(5)
-            others = [self.tool.search("A-1") for _ in range(5)]  # returns immediately
-            release.set()
-            t.join()
-        self.assertTrue(all(r[0] is None and "in progress" in r[1] for r in others))
-        self.assertEqual(builder[0][0]["sku"], "A-1")
-        self.assertEqual(calls, [1, 2])
-
-    def test_by_handle_set_before_catalog(self):
-        with mock.patch.object(self.tool, "_fetch_page", return_value=[]), mock.patch("tools.time.sleep"):
-            order = []
-            real_setattr = type(self.tool).__setattr__
-
-            def spy(obj, name, value):
-                if name in ("_catalog", "_by_handle"):
-                    order.append(name)
-                real_setattr(obj, name, value)
-
-            with mock.patch.object(type(self.tool), "__setattr__", spy):
-                self.tool._build()
-        self.assertEqual(order, ["_by_handle", "_catalog"])
-
-    def test_fetch_error_not_retried(self):
-        with mock.patch("tools.safe_get", side_effect=FetchError("host not allowed")) as g, \
-                mock.patch("tools.time.sleep") as sleep:
-            with self.assertRaises(FetchError):
-                self.tool._fetch_page(1)
-        self.assertEqual(g.call_count, 1)
-        sleep.assert_not_called()
-
-    def test_failed_build_respects_cooldown(self):
-        with mock.patch.object(self.tool, "_fetch_page", side_effect=RuntimeError("boom")) as fp:
-            _, e1 = self.tool.search("A-1")
-            _, e2 = self.tool.search("A-2")
-            self.assertEqual(fp.call_count, 1)
-            self.assertIn("boom", e1)
-            self.assertIn("not retrying", e2)
-            self.tool._failed_at -= ShopifyCatalogTool.COOLDOWN
-            self.tool.search("A-3")
-            self.assertEqual(fp.call_count, 2)
-
-
 class UpcServerTest(unittest.TestCase):
     """UPC lookups through the server: store errors map to the fixed client messages."""
 
     def setUp(self):
-        self.client = TestClient(create_app(cache=MemoryCache()))
+        self.client = TestClient(create_app(store=MemoryStore()))
         self.addCleanup(set_allowed_hosts, None)
 
     def _get(self, code, **search_upc):

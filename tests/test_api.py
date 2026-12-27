@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 
 import logging_setup
-from cache import MemoryCache
+from store import MemoryStore
 from errors import MAX_BODY_BYTES
 from parsers import set_allowed_hosts
 from rules import UnsupportedInput
@@ -57,7 +57,7 @@ class V1LookupTest(ApiTestCase):
         self.assertEqual(r.json(), {"items": [{
             "query": "WCP-1838", "status": "ok", "name": "IP10 Torx Plus Bits", "sku": "WCP-1838", "price": "9.99",
             "inStock": True, "stockStatus": "in_stock", "source": "shopify_rest",
-            "url": "https://wcproducts.com/products/wcp-1838", "error": None}]})
+            "url": "https://wcproducts.com/products/wcp-1838", "fetchedAt": None, "stale": False, "error": None}]})
 
     def test_get_url_returns_every_variant(self):
         with fake_resolve(result=[HIT, {**HIT, "sku": "WCP-1839"}]):
@@ -384,7 +384,7 @@ class ObservabilityTest(ApiTestCase):
 class CachedServerTest(unittest.TestCase):
     def test_create_app_accepts_a_cache(self):
         self.addCleanup(set_allowed_hosts, None)
-        client = TestClient(create_app(cache=MemoryCache()))
+        client = TestClient(create_app(store=MemoryStore()))
         self.assertEqual(client.get("/api/v1/lookup", params={"q": "https://evil.example/"}).status_code, 400)
 
 

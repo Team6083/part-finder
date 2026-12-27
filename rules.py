@@ -1,9 +1,10 @@
 import logging
 import re
-from cache import ResultCache, UrlMap
+from cache import UrlMap
 from parsers import host_matches, url_host
+from store import Store
 from tools import (
-    SearchTool, CachedTool, GenericUrlTool,
+    SearchTool, CachedTool, GenericUrlTool, Pruner,
     ShopifyHandleTool, ShopifyStorefrontTool, ShopifyCatalogTool,
     BigCommerceSearchTool, UpcTool,
 )
@@ -11,7 +12,7 @@ from tools import (
 log = logging.getLogger(__name__)
 
 
-UPC_MISS_TTL = 600  # seconds a UPC that no store has is remembered as "not found"
+MISS_TTL = 600.0  # seconds a "not found" is remembered; an unknown SKU or barcode costs a full search
 
 _SAFE_SKU = re.compile(r"[\w.\-]+")
 
@@ -54,21 +55,27 @@ def allowed_hosts(rules: list[Rule]) -> frozenset[str]:
 
 
 def build_rules(
-    cache: ResultCache | None = None,
+    store: Store | None = None,
     ttl: float | None = None,
     map_ttl: float | None = None,
     upc_budget: float | None = None,
+    max_stale: float | None = None,
 ) -> list[Rule]:
-    # Two cache layers over one backend: short-lived results (price/stock) and
-    # long-lived SKU -> product URL mappings that skip the search step.
-    url_map = UrlMap(cache, map_ttl) if cache else None
+    """The stores and what they answer to. With a ``store``, lookups are cached in it: results
+    (price/stock) for ``ttl`` and SKU -> product URL mappings, which skip the search step, for
+    ``map_ttl``. ``max_stale`` (server mode): see CachedTool."""
+    url_map = UrlMap(store, map_ttl) if store else None
+    pruner = None
+    if store:
+        keep = None if ttl is None else max(ttl, max_stale or 0)
+        pruner = Pruner(store, keep, MISS_TTL, map_ttl)
 
-    def w(tool, cacheable=True, miss_ttl=None):
-        return CachedTool(tool, cache, ttl, miss_ttl) if (cache and cacheable) else tool
+    def w(tool):
+        return CachedTool(tool, store, ttl, MISS_TTL, max_stale, pruner) if store else tool
 
     def storefront(base):
-        # Storefront search first; the old full-catalog crawl is the last resort.
-        return ShopifyStorefrontTool(base, fallback=ShopifyCatalogTool(base), url_map=url_map)
+        # Storefront search first; the full catalog only for SKUs the search does not find.
+        return ShopifyStorefrontTool(base, fallback=ShopifyCatalogTool(base, store, map_ttl), url_map=url_map)
 
     rev = BigCommerceSearchTool("https://www.revrobotics.com", url_map=url_map,
                                 url_fn=lambda sku: f"https://www.revrobotics.com/{sku.lower()}/")
@@ -94,8 +101,7 @@ def build_rules(
              sku(r"^\d{2}-\d{6}$"),      domain("store.ctr-electronics.com")),
         # UPC-A / EAN-13 / GTIN-14 barcodes. Only the BigCommerce stores expose a UPC to search by;
         # goBILDA first since REV's search is much slower.
-        # A miss is remembered for UPC_MISS_TTL: an unknown barcode costs a full search of both stores.
-        Rule(w(UpcTool([gobilda, rev], budget=upc_budget), miss_ttl=UPC_MISS_TTL),
+        Rule(w(UpcTool([gobilda, rev], budget=upc_budget)),
              sku(r"^\d{12,14}$")),
     ]
 

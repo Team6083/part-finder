@@ -48,7 +48,7 @@ SKUS = {
     "5000-0002-0001": ("goBILDA",   True),
     "1310-0016-4008": ("goBILDA",   True),
 }
-SLOW = {"am-5484_BN2CMA": ("AndyMark (catalog fallback)", False)}  # not in Storefront search
+SLOW = {"am-5484_BN2CMA": ("AndyMark (catalog fallback)", True)}  # not in Storefront search
 
 MARKERS = [  # first match wins; order matters
     ("result-cache", "cache hit for"),
