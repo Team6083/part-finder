@@ -1,6 +1,9 @@
 .venv
 .git
 .github
+.claude
+api/
+docs/
 poc/
 tests/
 scripts/
@@ -10,5 +13,6 @@ __pycache__/
 *.json
 *.tmp
 .pytest_cache/
+.ruff_cache/
 .dockerignore
 Dockerfile

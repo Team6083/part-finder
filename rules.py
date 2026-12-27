@@ -5,7 +5,7 @@ from parsers import host_matches, url_host
 from tools import (
     SearchTool, CachedTool, GenericUrlTool,
     ShopifyHandleTool, ShopifyStorefrontTool, ShopifyCatalogTool,
-    JsonLdHandleTool, BigCommerceSearchTool, UpcTool,
+    BigCommerceSearchTool, UpcTool,
 )
 
 log = logging.getLogger(__name__)
@@ -23,7 +23,8 @@ def sku(pattern: str):
 
 
 def domain(*hosts: str):
-    """Condition: matches URLs whose hostname is one of hosts or a subdomain of one."""
+    """Condition: matches URLs whose hostname is exactly one of hosts (list www and apex variants
+    separately). In serve mode these hostnames are also the only ones that may be fetched."""
     hosts = tuple(h.lower() for h in hosts)
 
     def cond(token, is_url):
@@ -56,6 +57,7 @@ def build_rules(
     cache: ResultCache | None = None,
     ttl: float | None = None,
     map_ttl: float | None = None,
+    upc_budget: float | None = None,
 ) -> list[Rule]:
     # Two cache layers over one backend: short-lived results (price/stock) and
     # long-lived SKU -> product URL mappings that skip the search step.
@@ -75,25 +77,25 @@ def build_rules(
     return [
         Rule(w(ShopifyHandleTool("https://wcproducts.com",
                                  fallback=ShopifyStorefrontTool("https://wcproducts.com", url_map=url_map))),
-             sku(r"^wcp-\d+$"),            domain("wcproducts.com")),
+             sku(r"^wcp-\d+$"),            domain("wcproducts.com", "www.wcproducts.com")),
         Rule(w(storefront("https://www.andymark.com")),
-             sku(r"^am-\d+"),              domain("andymark.com")),
+             sku(r"^am-\d+"),              domain("www.andymark.com", "andymark.com")),
         Rule(w(rev),
-             sku(r"^rev-\d+-\d+"),         domain("revrobotics.com")),
+             sku(r"^rev-\d+-\d+"),         domain("www.revrobotics.com", "revrobotics.com")),
         Rule(w(storefront("https://www.thethriftybot.com")),
-             sku(r"^ttb-\d+"),             domain("thethriftybot.com")),
+             sku(r"^ttb-\d+"),             domain("www.thethriftybot.com", "thethriftybot.com")),
         Rule(w(gobilda),
-             sku(r"^\d{4}-\d{4}-\d{4}$"), domain("gobilda.com")),
+             sku(r"^\d{4}-\d{4}-\d{4}$"), domain("www.gobilda.com", "gobilda.com")),
         # Swerve Drive Specialties (Shopify): products have no SKUs, so URL lookups only.
         Rule(w(ShopifyHandleTool("https://www.swervedrivespecialties.com")),
-             domain("swervedrivespecialties.com")),
+             domain("www.swervedrivespecialties.com", "swervedrivespecialties.com")),
         # CTR Electronics: own parts use NN-NNNNNN SKUs. It also resells WCP parts, which stay on the WCP rule.
         Rule(w(storefront("https://store.ctr-electronics.com")),
              sku(r"^\d{2}-\d{6}$"),      domain("store.ctr-electronics.com")),
         # UPC-A / EAN-13 / GTIN-14 barcodes. Only the BigCommerce stores expose a UPC to search by;
         # goBILDA first since REV's search is much slower.
         # A miss is remembered for UPC_MISS_TTL: an unknown barcode costs a full search of both stores.
-        Rule(w(UpcTool([gobilda, rev]), miss_ttl=UPC_MISS_TTL),
+        Rule(w(UpcTool([gobilda, rev], budget=upc_budget), miss_ttl=UPC_MISS_TTL),
              sku(r"^\d{12,14}$")),
     ]
 

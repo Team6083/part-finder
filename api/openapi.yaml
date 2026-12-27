@@ -1,0 +1,430 @@
+openapi: 3.1.0
+info:
+  title: Part Finder
+  summary: Robotics parts price and stock lookup.
+  description: 'Looks up a part by SKU, UPC/EAN barcode or product URL at the supported stores.
+
+
+    Errors always use `{"error": {"code", "message", "details"}}`. The unversioned `/lookup` paths are
+    deprecated and keep their original response shape.'
+  version: 1.0.0
+paths:
+  /api/v1/lookup:
+    get:
+      summary: Look up a part by SKU, barcode or URL
+      description: 'Returns every variant of the product when given a URL. A failure is an HTTP error:
+
+        400 for input no store handles, 404 when the store has no such part, 503 or 504 when the
+
+        store fails or is slow.'
+      operationId: lookup
+      security:
+      - ApiKeyAuth: []
+      parameters:
+      - name: q
+        in: query
+        required: true
+        schema:
+          type: string
+          maxLength: 2048
+          description: SKU, UPC/EAN barcode, or product URL
+          title: Q
+        description: SKU, UPC/EAN barcode, or product URL
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LookupResponse'
+        '400':
+          description: The request is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: A valid API key is required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The resource was not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '405':
+          description: The method is not allowed for this path.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: An internal error occurred.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: An upstream service is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: An upstream service timed out.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      summary: Look up several parts
+      description: 'Always 200 when the request itself is valid: a part that cannot be looked up is an
+        item
+
+        with `status` `error` and an `error` object, not a failed request.'
+      operationId: lookupBatch
+      security:
+      - ApiKeyAuth: []
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LookupResponse'
+        '400':
+          description: The request is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: A valid API key is required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '405':
+          description: The method is not allowed for this path.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: The request body is too large.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: An internal error occurred.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchRequest'
+  /lookup:
+    get:
+      summary: 'Deprecated: look up a part'
+      description: 'Deprecated: use `GET /api/v1/lookup`. Always 200 with a bare array; failures are items.'
+      operationId: legacyLookup
+      deprecated: true
+      security:
+      - ApiKeyAuth: []
+      parameters:
+      - name: q
+        in: query
+        required: true
+        schema:
+          type: string
+          maxLength: 2048
+          description: SKU, UPC/EAN barcode, or product URL
+          title: Q
+        description: SKU, UPC/EAN barcode, or product URL
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LegacyLookupResult'
+                title: Response Legacylookup
+        '400':
+          description: The request is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: A valid API key is required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '405':
+          description: The method is not allowed for this path.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: An internal error occurred.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      summary: 'Deprecated: look up several parts'
+      description: 'Deprecated: use `POST /api/v1/lookup`. Results are flattened into one array.'
+      operationId: legacyLookupBatch
+      deprecated: true
+      security:
+      - ApiKeyAuth: []
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LegacyLookupResult'
+                title: Response Legacylookupbatch
+        '400':
+          description: The request is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: A valid API key is required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '405':
+          description: The method is not allowed for this path.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: The request body is too large.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: An internal error occurred.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchRequest'
+components:
+  schemas:
+    ErrorBody:
+      properties:
+        code:
+          type: string
+          title: Code
+        message:
+          type: string
+          title: Message
+        details:
+          additionalProperties: true
+          type: object
+          title: Details
+          description: Extra data; `fields` (a list of FieldError) for `invalid_request`.
+      type: object
+      required:
+      - code
+      - message
+      - details
+      title: ErrorBody
+    ErrorResponse:
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorBody'
+      type: object
+      required:
+      - error
+      title: ErrorResponse
+    ItemError:
+      properties:
+        code:
+          type: string
+          title: Code
+          description: 'An error code, as for a failed GET: `invalid_request`, `not_found`, `upstream_timeout`,
+            `upstream_unavailable` or `internal_error`.'
+        message:
+          type: string
+          title: Message
+      type: object
+      required:
+      - code
+      - message
+      title: ItemError
+    LegacyLookupResult:
+      properties:
+        status:
+          type: string
+          title: Status
+        name:
+          type: string
+          title: Name
+          default: ''
+        sku:
+          type: string
+          title: Sku
+          default: ''
+        price:
+          type: string
+          title: Price
+          default: ''
+        in_stock:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: In Stock
+        stock_status:
+          type: string
+          title: Stock Status
+          default: ''
+        source:
+          type: string
+          title: Source
+          default: ''
+        url:
+          type: string
+          title: Url
+          default: ''
+        error:
+          type: string
+          title: Error
+          default: ''
+      type: object
+      required:
+      - status
+      title: LegacyLookupResult
+      description: The shape of the unversioned /lookup, unchanged since before /api/v1.
+    LookupItem:
+      properties:
+        query:
+          type: string
+          title: Query
+          description: The input this item answers.
+        status:
+          type: string
+          enum:
+          - ok
+          - error
+          title: Status
+        name:
+          type: string
+          title: Name
+          default: ''
+        sku:
+          type: string
+          title: Sku
+          default: ''
+        price:
+          type: string
+          title: Price
+          description: Decimal string, e.g. `9.99`.
+          default: ''
+        inStock:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Instock
+        stockStatus:
+          type: string
+          title: Stockstatus
+          description: '`in_stock`, `out_of_stock`, `preorder` or `unknown`; empty on error.'
+          default: ''
+        source:
+          type: string
+          title: Source
+          default: ''
+        url:
+          type: string
+          title: Url
+          default: ''
+        error:
+          anyOf:
+          - $ref: '#/components/schemas/ItemError'
+          - type: 'null'
+      type: object
+      required:
+      - query
+      - status
+      title: LookupItem
+    LookupResponse:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/LookupItem'
+          type: array
+          title: Items
+      type: object
+      required:
+      - items
+      title: LookupResponse
+    FieldError:
+      properties:
+        field:
+          description: JSON path of the offending value, e.g. `queries[2]`.
+          title: Field
+          type: string
+        code:
+          description: '`required`, `invalid`, `too_long`, `too_short` or `unknown_field`.'
+          title: Code
+          type: string
+        message:
+          title: Message
+          type: string
+      required:
+      - field
+      - code
+      - message
+      title: FieldError
+      type: object
+    BatchRequest:
+      additionalProperties: false
+      properties:
+        queries:
+          description: SKUs, UPC/EAN barcodes or product URLs.
+          items:
+            maxLength: 2048
+            type: string
+          maxItems: 50
+          title: Queries
+          type: array
+      required:
+      - queries
+      title: BatchRequest
+      type: object
+      description: '`queries` holds at most MAX_BATCH items (default 50); the body at most 1048576 bytes.
+        Unknown fields are rejected.'
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      description: Required only when the server has API_KEY set.
+      in: header
+      name: X-API-Key

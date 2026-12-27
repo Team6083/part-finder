@@ -7,7 +7,8 @@ import argparse
 import logging
 import os
 
-from cache import FileCache, MemoryCache
+import config
+from cache import FileCache
 from rules import build_rules, resolve
 from formatters import TSV_HEADER, format_tsv, format_human
 
@@ -24,7 +25,7 @@ def _add_cache_args(parser):
     )
     group.add_argument(
         "--no-cache", action="store_true",
-        help="Disable all caching (serve otherwise caches in memory, per process)",
+        help="Disable all caching (already the default unless --cache-file is given)",
     )
     parser.add_argument(
         "--cache-ttl", type=float, default=DEFAULT_CACHE_TTL_HOURS, metavar="HOURS",
@@ -49,22 +50,21 @@ def _setup_logging(verbose):
         logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 
-def _make_cache(args, default_memory=False):
+def _make_cache(args):
     ttl = None if args.cache_ttl == 0 else args.cache_ttl * 3600
     map_ttl = None if args.map_ttl == 0 else args.map_ttl * 3600
-    if args.no_cache:
-        cache = None
-    elif args.cache_file:
-        cache = FileCache(args.cache_file)
-    else:
-        cache = MemoryCache(int(os.environ.get("PART_FINDER_CACHE_MAX_ENTRIES", 10_000))) if default_memory else None
+    cache = None if args.no_cache or not args.cache_file else FileCache(args.cache_file)
     return cache, ttl, map_ttl
 
 
 def run_cli(args):
     _setup_logging(args.verbose)
     cache, ttl, map_ttl = _make_cache(args)
-    rules = build_rules(cache, ttl, map_ttl)
+    try:
+        upc_budget = config.load_pipe_upc_budget(os.environ)
+    except config.ConfigError as e:
+        config.exit_with(e)
+    rules = build_rules(cache, ttl, map_ttl, upc_budget)
     delay = 0.0 if args.no_delay else args.delay
     first = True
 
@@ -108,23 +108,14 @@ def run_cli(args):
         sys.exit(0)
 
 
-def run_serve(args):
+def run_serve():
+    """Server mode is configured by environment variables only (docs/configuration.md)."""
     try:
-        import uvicorn
-        from server import create_app
-    except ImportError:
-        print(
-            "Server dependencies missing. Install with:\n"
-            "  pip install 'part-finder[server]'",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    _setup_logging(args.verbose)
-    # A long-running server always caches; without --cache-file it is per-process memory.
-    cache, ttl, map_ttl = _make_cache(args, default_memory=True)
-    app = create_app(cache=cache, ttl=ttl, map_ttl=map_ttl)
-    uvicorn.run(app, host=args.host, port=args.port)
+        settings = config.load(os.environ)
+    except config.ConfigError as e:
+        config.exit_with(e)
+    import serve
+    sys.exit(serve.run(settings))
 
 
 def main():
@@ -146,13 +137,8 @@ def main():
     _add_verbose_arg(pipe)
 
     # ── serve ───────────────────────────────────────
-    serve = subparsers.add_parser("serve", help="Start HTTP API server")
-    serve.add_argument("--host", default="0.0.0.0", metavar="HOST",
-                       help="Bind address (default: 0.0.0.0, reachable from other machines; use 127.0.0.1 for local only)")
-    serve.add_argument("--port", type=int, default=8000, metavar="PORT",
-                       help="Port to listen on (default: 8000)")
-    _add_cache_args(serve)
-    _add_verbose_arg(serve)
+    subparsers.add_parser("serve", help="Start the HTTP API server (configured by environment variables, "
+                                        "see docs/configuration.md)")
 
     # Default to pipe mode when no subcommand is given, so that
     # `part-finder --no-delay` still works without typing "pipe".
@@ -162,7 +148,7 @@ def main():
     args = parser.parse_args()
 
     if args.command == "serve":
-        run_serve(args)
+        run_serve()
     else:
         run_cli(args)
 

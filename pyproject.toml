@@ -1,0 +1,45 @@
+[project]
+name = "part-finder"
+# The release version is injected at build time (APP_VERSION); this value is a placeholder.
+version = "0.0.0"
+description = "Robotics parts price and stock lookup: a CLI and an HTTP API."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "fastapi>=0.139.0",
+    "prometheus-client>=0.27.0",
+    "requests>=2.34.2",
+    "urllib3>=2.0",
+    "uvicorn[standard]>=0.51.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pip-audit>=2.10.1",
+    "pytest>=9.2.0",
+    "pyyaml>=6.0.5",
+    "ruff>=0.17.8",
+]
+
+[tool.uv]
+# An application, not a library: the modules at the repo root are run directly.
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+extend-exclude = ["poc"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+# Long lines are tolerated (no formatter is enforced); tools.py keeps its single-letter names.
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tools.py" = ["E741"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

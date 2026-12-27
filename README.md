@@ -5,11 +5,16 @@ Supports WCP, AndyMark, REV Robotics, ThriftyBot, goBILDA, CTR Electronics, and 
 
 ## Setup
 
+Requires Python 3.13 and [uv](https://docs.astral.sh/uv/).
+
 ```bash
-git clone https://github.com/yourname/part-finder
+git clone https://github.com/Team6083/part-finder
 cd part-finder
-pip install -r requirements.txt
+uv sync
+uv run python main.py --help
 ```
+
+The examples below say `python main.py`; run them as `uv run python main.py` (or activate `.venv`).
 
 ---
 
@@ -55,7 +60,11 @@ python main.py -v          # also: python main.py serve -v
 
 Logs to stderr which tool handled each lookup: the matched rule, cache hit/miss,
 and any fallback (e.g. Storefront search → catalog). stdout is unchanged, so
-`--format json` output stays machine-readable.
+`--format json` output stays machine-readable. (The server logs JSON on stdout instead; set
+`LOG_LEVEL=debug` there.)
+
+`pipe` reads one environment variable, `UPC_BUDGET` (see [docs/configuration.md](docs/configuration.md));
+everything else is a flag.
 
 ### Caching
 
@@ -77,8 +86,9 @@ There are two cache layers over the same backend:
 
 When the result cache expires, a URL map hit goes straight to the product page and
 skips the search. If that page 404s or no longer has the SKU, the entry is dropped
-and the search runs again. `serve` caches in memory by default (per process, bounded, least recently used evicted);
-pass `--no-cache` to turn caching off. A `--cache-file` is safe for one process at a time:
+and the search runs again. `serve` caches in memory by default (per process, bounded, least recently used evicted) and takes its
+cache settings from the `CACHE_*` environment variables;
+`pipe` does not cache unless given `--cache-file`. A cache file is safe for one process at a time:
 two processes sharing a file can overwrite each other's entries.
 
 For AndyMark, ThriftyBot, and CTRE, lookups use Storefront API search. Only when that finds
@@ -87,8 +97,8 @@ catalog (kept in memory for the rest of the session).
 
 ### Checking the cache against live stores
 
-`scripts/cache_smoke.py` starts `serve -v`, queries each SKU three times (cold, immediately
-again, after the result TTL expires) and reports from the server log which path served each one:
+`scripts/cache_smoke.py` starts `serve` (with `LOG_LEVEL=debug` on spare ports), queries each SKU three times
+(cold, immediately again, after the result TTL expires) and reports from the server's JSON log which path served each one:
 a fresh fetch, a result-cache hit, or a URL-map hit. It calls the real store sites, so it is a manual
 check and is not run by CI or included in the Docker image.
 
@@ -102,18 +112,35 @@ python scripts/cache_smoke.py --slow           # also an AndyMark SKU that force
 
 ## HTTP server
 
-Requires `fastapi` and `uvicorn`:
+Everything the server needs is installed by `uv sync`. It is configured only through environment
+variables (the `serve` command takes no flags), and an invalid setting stops it at startup with
+every problem listed. See [docs/configuration.md](docs/configuration.md).
 
 ```bash
-pip install fastapi "uvicorn[standard]"
+uv run python main.py serve                                  # API on :8080, ops on :9090
+LISTEN_ADDR=127.0.0.1:8080 CACHE_FILE=cache.json uv run python main.py serve
 ```
 
+**Intended for in-cluster use.** The only access control is the optional `API_KEY` (`X-API-Key`
+header). If this service is ever exposed beyond the cluster, put it behind Keycloak JWT
+authentication first, as our API standard requires for public APIs; the API key is not a
+substitute.
+
+### Docker
+
 ```bash
-python main.py serve
-python main.py serve --host 127.0.0.1 --port 8080 --cache-file cache.json
+docker build --build-arg APP_VERSION=1.2.3 --build-arg APP_COMMIT=$(git rev-parse HEAD) -t part-finder .
+docker run --rm --read-only -p 8080:8080 -p 9090:9090 part-finder
 ```
+
+The image runs as `65532:65532`, works with a read-only root filesystem (a `CACHE_FILE` needs a
+writable volume), exposes 8080 (API) and 9090 (ops), and runs `python main.py serve` as PID 1.
+CI publishes `ghcr.io/team6083/part-finder`.
 
 ### Endpoints
+
+API port (`LISTEN_ADDR`, default `:8080`). The full contract is [api/openapi.yaml](api/openapi.yaml)
+(OpenAPI 3.1, generated from the app; there are no `/docs` or `/openapi.json` routes).
 
 **Single lookup**
 ```
@@ -130,40 +157,93 @@ Content-Type: application/json
 {"queries": ["WCP-1838", "am-0255_15T", "REV-11-2159"]}
 ```
 
-The unversioned `/lookup` paths still work for existing callers but are deprecated.
+Bodies are limited to 1 MiB (413), `queries` to `MAX_BATCH` entries of at most 2048 characters, and unknown
+fields are rejected (400).
 
-**Interactive docs** — `http://localhost:8000/docs`
+Ops port (`METRICS_LISTEN_ADDR`, default `:9090`; `off` disables it; never served on the API port):
+`/healthz` (alive), `/readyz` (200; 503 once shutdown starts) and `/metrics` (Prometheus:
+`part_finder_http_requests_total{route,method,status}`, `part_finder_http_request_duration_seconds{route,method}`).
 
-### Hardening for public deployment
-
-| Setting | Effect |
-|---|---|
-| `PART_FINDER_API_KEY` | If set, every lookup call must send `X-API-Key: <value>` (constant-time compare), else 401. Unset = no auth. |
-| `PART_FINDER_MAX_BATCH` | Max queries per batch lookup (default 50); more returns 422. |
-| `PART_FINDER_UPC_BUDGET` | Seconds one UPC lookup may spend across stores before it stops starting new requests (default 30); a timeout returns `upstream error`. Must be a positive number, else startup fails. |
-| `PART_FINDER_CACHE_MAX_ENTRIES` | Max entries in the in-memory cache, evicted least recently used (default 10000). |
-
-Queries are limited to 2048 characters. Only the store hosts from `rules.py` are fetched
-(redirects are followed manually, at most 5 hops, each checked against that list) and responses are
-capped at 5 MB. Error messages to clients are fixed strings (`not found`, `unsupported input`,
-`upstream error`); details go to the server log. The Docker image runs as a non-root user.
-`/docs` is not protected by the API key.
+The unversioned `GET /lookup` and `POST /lookup` are **deprecated** and keep their original response shape
+(see below), but share the headers, limits and error format of everything else.
 
 ### Response
 
+`GET` and `POST /api/v1/lookup` return `{"items": [...]}`; every item has the same shape:
+
 ```json
 {
-  "status": "ok",
-  "name": "IP10 Torx Plus Bits (50mm Length, 2-Pack)",
-  "sku": "WCP-1838",
-  "price": "9.99",
-  "in_stock": true,
-  "stock_status": "in_stock",
-  "source": "shopify_rest",
-  "url": "https://wcproducts.com/products/wcp-1838",
-  "error": ""
+  "items": [{
+    "query": "WCP-1838",
+    "status": "ok",
+    "name": "IP10 Torx Plus Bits (50mm Length, 2-Pack)",
+    "sku": "WCP-1838",
+    "price": "9.99",
+    "inStock": true,
+    "stockStatus": "in_stock",
+    "source": "shopify_rest",
+    "url": "https://wcproducts.com/products/wcp-1838",
+    "error": null
+  }]
 }
 ```
+
+A URL for a product with several variants returns one item per variant. `stockStatus` is `in_stock`,
+`out_of_stock`, `preorder` or `unknown`.
+
+**Errors** always look like `{"error": {"code": "...", "message": "...", "details": {}}}`:
+
+| Case | HTTP | `code` |
+|---|---|---|
+| Invalid request (`details.fields[]` of `{field, code, message}`, e.g. `queries[2]`) | 400 | `invalid_request` |
+| `GET`: input no store handles (field `q`, code `invalid`) | 400 | `invalid_request` |
+| Missing or wrong `X-API-Key` (only when `API_KEY` is set) | 401 | `unauthenticated` |
+| `GET`: the store has no such part; or no such route | 404 | `not_found` |
+| Wrong method (`Allow` lists every method of the path) | 405 | `method_not_allowed` |
+| Body over 1 MiB | 413 | `payload_too_large` |
+| Unexpected error | 500 | `internal_error` |
+| `GET`: the store failed | 503 | `upstream_unavailable` |
+| `GET`: the store timed out | 504 | `upstream_timeout` |
+
+`POST /api/v1/lookup` is `200` even when some or all lookups fail: such an item has `"status": "error"` and
+`"error": {"code", "message"}` with the same `code` values as above. Messages are fixed strings; nothing from
+the store or the server's internals is returned.
+
+Every response carries `X-App-Version`, `X-App-Commit` (from `APP_VERSION`/`APP_COMMIT`), `X-Request-ID`
+(a sane incoming value is kept, otherwise one is generated) and `X-Content-Type-Options: nosniff`. There is no CORS.
+
+**Deprecated `/lookup`** returns a bare array with snake_case fields and HTTP 200, failures as items:
+
+```json
+[{"status": "ok", "name": "...", "sku": "WCP-1838", "price": "9.99", "in_stock": true,
+  "stock_status": "in_stock", "source": "shopify_rest", "url": "...", "error": ""}]
+```
+
+with `error` one of `not found`, `unsupported input`, `upstream error` on a failed item.
+
+### Logs
+
+One JSON object per line on stdout (uvicorn's included). Each request logs `msg=http_request` with `method`,
+`route` (the template, not the path), `status`, `duration_ms` and `request_id`; the request id is also on
+warnings the lookup raises. Query strings, API keys and tokens are never logged (URLs in messages are cut at
+the `?`). `LOG_LEVEL=debug` adds which tool handled each lookup.
+
+### Shutdown
+
+On SIGTERM `/readyz` returns 503 at once, the API keeps accepting connections for about 5 seconds (time for
+Kubernetes to take the pod out of the endpoints), then it stops accepting and waits up to `SHUTDOWN_TIMEOUT`
+for requests in flight. Set `terminationGracePeriodSeconds` above `SHUTDOWN_TIMEOUT` + 5s. Any startup
+failure, including a port in use, exits with code 1.
+
+### Outbound requests (SSRF)
+
+The server only fetches the store hostnames named in `rules.py`, matched exactly (`www.` and apex are listed
+separately; a subdomain is not the store), on the default http/https ports. This is checked for the first
+request and for every redirect hop, for both page fetches and Storefront GraphQL calls. Connections go only to
+public IP addresses: the address a socket is opened to is the one that was checked, so loopback, private,
+link-local (including cloud metadata), multicast, reserved and IPv4-mapped IPv6 addresses are refused even if
+a hostname resolves to one. Proxy environment variables are ignored, TLS is verified, and responses are capped
+at 5 MB. (`pipe` has no such limits: its generic URL fallback fetches any URL you give it.)
 
 ---
 
@@ -185,7 +265,7 @@ set on their products. WCP does set Shopify variant barcodes, but UPC lookup the
 On goBILDA, only the UPC of a page's default variant is found: its option labels carry no
 SKU, so options are not queried. 13- and 14-digit codes with leading zeros are reduced to the
 12-digit UPC-A before searching. One UPC lookup can check several candidate pages and each of
-their options, so it stops starting new requests after `PART_FINDER_UPC_BUDGET` seconds (default 30).
+their options, so it stops starting new requests after `UPC_BUDGET` (default 30s).
 With a cache, a UPC that no store has is remembered as `not found` for 10 minutes, so repeating it
 doesn't search both stores again. Upstream failures (timeouts, budget) are never cached.
 With a cache, the UPC → product page mapping goes in the URL map like SKUs do.
@@ -194,7 +274,8 @@ Direct URLs from any supported store are also accepted.
 On Shopify stores (WCP, AndyMark, ThriftyBot, CTRE, SDS), a URL with `?variant=<id>` returns only
 that variant; without it every variant is returned, each with its own `?variant=` URL.
 On the CLI, unknown URLs fall back to auto-detection (Shopify product lookup or JSON-LD). `serve` never
-fetches hosts that no rule names: unknown URLs and unmatched inputs return an error.
+fetches hosts that no rule names: unknown URLs and unmatched inputs are rejected (`GET` 400, a batch item with
+`invalid_request`).
 
 Shopify products are read through the Storefront GraphQL API (`product(handle:)`, always over
 https). The theme's `/products/{handle}.js` is only used when the API call itself fails (logged
@@ -212,37 +293,61 @@ Edit `rules.py` and add a `Rule` to `build_rules()`.
 ```python
 # Shopify — SKU is the URL handle (like WCP)
 Rule(w(ShopifyHandleTool("https://example.com")),
-     sku(r"^ex-\d+$"), domain("example.com"))
+     sku(r"^ex-\d+$"), domain("www.example.com", "example.com"))
 
 # Shopify — SKU is not the handle, needs catalog scan (like AndyMark)
 Rule(w(ShopifyCatalogTool("https://example.com")),
-     sku(r"^ex-\d+"), domain("example.com"))
+     sku(r"^ex-\d+"), domain("www.example.com", "example.com"))
 
 # BigCommerce — search-based (like goBILDA)
 Rule(w(BigCommerceSearchTool("https://example.com")),
-     sku(r"^\d{4}-\d{4}$"), domain("example.com"))
+     sku(r"^\d{4}-\d{4}$"), domain("www.example.com", "example.com"))
 ```
 
 A `Rule` accepts any number of `sku(pattern)` (regex) and `domain(host, ...)` conditions.
-`domain()` takes plain hostnames and matches a URL whose hostname is exactly that host or a
-subdomain of it (`example.com` matches `www.example.com`, not `notexample.com` or
-`evil.com/?x=example.com`). In `serve` mode these hosts are also the only hosts the server will
+`domain()` takes plain hostnames and matches a URL whose hostname is exactly one of them: list the
+`www.` and apex variants (`domain("www.example.com", "example.com")`); `evil.example.com` and
+`notexample.com` do not match. In `serve` mode these hosts are also the only hosts the server will
 fetch, including redirect targets, so a new store needs no other allowlist change.
-When a cache is active (`--cache-file`, or always for `serve` unless `--no-cache`), all rules are
+When a cache is active (`--cache-file`, or always for `serve`), all rules are
 automatically wrapped with `CachedTool`.
 
 ---
+
+## Development
+
+```bash
+uv sync                                          # create .venv from uv.lock
+uv run ruff check .                              # lint
+uv run pytest                                    # tests (no network)
+uv run python scripts/gen_openapi.py             # regenerate api/openapi.yaml after an API change
+uv run python scripts/gen_openapi.py --check     # what CI runs
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## Project structure
 
 ```
 part-finder/
-├── main.py         # CLI entry point + serve subcommand
-├── server.py       # FastAPI app
+├── main.py         # CLI entry point (`pipe`) and the `serve` command
+├── serve.py        # server runner: API and ops listeners, signals, graceful shutdown
+├── server.py       # FastAPI app: /api/v1/lookup and the deprecated /lookup
+├── middleware.py   # request id, headers, body limit, access log, request metrics
+├── errors.py       # the error format
+├── ops.py          # /healthz, /readyz, /metrics
+├── config.py       # environment variables, validated together
+├── logging_setup.py# JSON logging
+├── netguard.py     # outbound HTTP: public IPs only, no proxies
 ├── parsers.py      # HTTP fetch, Shopify Storefront API / .js, JSON-LD
 ├── cache.py        # ResultCache, MemoryCache, FileCache
 ├── tools.py        # SearchTool and all store implementations
 ├── rules.py        # sku(), domain(), Rule, build_rules, resolve
 ├── formatters.py   # format_human, format_tsv
-└── requirements.txt
+├── api/openapi.yaml
+├── docs/configuration.md
+├── scripts/        # gen_openapi.py, cache_smoke.py
+├── tests/
+├── pyproject.toml, uv.lock
+└── Dockerfile
 ```

@@ -49,12 +49,12 @@ class ServerSsrfTest(HostPolicyMixin, unittest.TestCase):
         self.client = TestClient(create_app(cache=MemoryCache()))
 
     def test_ssrf_urls_rejected_without_network(self):
-        with mock.patch("requests.get") as get, mock.patch("requests.post") as post:
+        with mock.patch("netguard.http_get") as get, mock.patch("netguard.http_post") as post:
             for url in SSRF_URLS:
-                body = self.client.get("/api/v1/lookup", params={"q": url}).json()
+                body = self.client.get("/lookup", params={"q": url}).json()
                 self.assertEqual(body[0]["status"], "error", url)
                 self.assertEqual(body[0]["error"], "unsupported input", url)
-            batch = self.client.post("/api/v1/lookup", json={"queries": SSRF_URLS + ["nonsense"]}).json()
+            batch = self.client.post("/lookup", json={"queries": SSRF_URLS + ["nonsense"]}).json()
             self.assertTrue(all(b["status"] == "error" for b in batch))
         get.assert_not_called()
         post.assert_not_called()
@@ -96,42 +96,44 @@ class RoutingTest(unittest.TestCase):
 
     def test_allowed_hosts_from_rules(self):
         self.assertEqual(allowed_hosts(self.rules), {
-            "wcproducts.com", "andymark.com", "revrobotics.com", "thethriftybot.com", "gobilda.com",
-            "swervedrivespecialties.com", "store.ctr-electronics.com"})
+            "wcproducts.com", "www.wcproducts.com", "andymark.com", "www.andymark.com",
+            "revrobotics.com", "www.revrobotics.com", "thethriftybot.com", "www.thethriftybot.com",
+            "gobilda.com", "www.gobilda.com", "swervedrivespecialties.com", "www.swervedrivespecialties.com",
+            "store.ctr-electronics.com"})
 
 
 class FetchTest(HostPolicyMixin, unittest.TestCase):
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_redirect_to_disallowed_host_refused(self, get):
-        set_allowed_hosts({"andymark.com"})
+        set_allowed_hosts({"www.andymark.com"})
         get.return_value = _redirect("http://169.254.169.254/latest/meta-data/")
         with self.assertRaises(FetchError):
             _fetch("https://www.andymark.com/x")
         self.assertEqual(get.call_count, 1)
 
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_redirect_within_allowlist_followed(self, get):
-        set_allowed_hosts({"andymark.com"})
+        set_allowed_hosts({"www.andymark.com"})
         get.side_effect = [_redirect("/y"), _ok(b"hi")]
         r = _fetch("https://www.andymark.com/x")
         self.assertEqual(r._content, b"hi")
         self.assertEqual(get.call_args.args[0], "https://www.andymark.com/y")
         self.assertIs(get.call_args.kwargs["allow_redirects"], False)
 
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_no_allowlist_follows_any_host(self, get):
         get.side_effect = [_redirect("http://other.example/z"), _ok()]
         _fetch("http://a.example/x")
         self.assertEqual(get.call_args.args[0], "http://other.example/z")
 
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_redirect_loop_capped(self, get):
         get.return_value = _redirect("http://a.example/x")
         with self.assertRaises(FetchError):
             _fetch("http://a.example/x")
         self.assertEqual(get.call_count, parsers.MAX_REDIRECTS + 1)
 
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_body_size_capped(self, get):
         get.return_value = _ok(b"x" * 100)
         with self.assertRaises(FetchError):
@@ -140,7 +142,7 @@ class FetchTest(HostPolicyMixin, unittest.TestCase):
         with self.assertRaises(FetchError):
             _fetch("http://a.example/x", max_bytes=10)
 
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_non_http_scheme_refused(self, get):
         with self.assertRaises(FetchError):
             _fetch("file:///etc/passwd")
@@ -151,13 +153,13 @@ class ServerLimitsTest(HostPolicyMixin, unittest.TestCase):
     def test_batch_limit(self):
         client = TestClient(create_app(max_batch=3))
         self.assertEqual(client.post("/api/v1/lookup", json={"queries": ["nope"] * 3}).status_code, 200)
-        self.assertEqual(client.post("/api/v1/lookup", json={"queries": ["nope"] * 4}).status_code, 422)
+        self.assertEqual(client.post("/api/v1/lookup", json={"queries": ["nope"] * 4}).status_code, 400)
 
     def test_oversized_batch_rejected_by_model(self):
         client = TestClient(create_app(max_batch=2))
         r = client.post("/api/v1/lookup", json={"queries": ["a"] * 3})
-        self.assertEqual(r.status_code, 422)
-        self.assertEqual(r.json()["detail"][0]["type"], "too_long")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["error"]["details"]["fields"][0]["code"], "too_long")
 
     def test_invalid_limits_rejected_at_startup(self):
         for bad in (0, -1):
@@ -165,46 +167,28 @@ class ServerLimitsTest(HostPolicyMixin, unittest.TestCase):
                 create_app(max_batch=bad)
             with self.assertRaises(ValueError):
                 MemoryCache(max_entries=bad)
-        with mock.patch.dict("os.environ", {"PART_FINDER_MAX_BATCH": "0"}), self.assertRaises(ValueError):
-            create_app()
-
-    def test_batch_limit_from_env(self):
-        with mock.patch.dict("os.environ", {"PART_FINDER_MAX_BATCH": "2"}):
-            client = TestClient(create_app())
-        self.assertEqual(client.post("/api/v1/lookup", json={"queries": ["a"] * 3}).status_code, 422)
 
     def test_query_length_capped(self):
         client = TestClient(create_app())
-        self.assertEqual(client.get("/api/v1/lookup", params={"q": "a" * 2049}).status_code, 422)
-        self.assertEqual(client.post("/api/v1/lookup", json={"queries": ["a" * 2049]}).status_code, 422)
+        self.assertEqual(client.get("/api/v1/lookup", params={"q": "a" * 2049}).status_code, 400)
+        self.assertEqual(client.post("/api/v1/lookup", json={"queries": ["a" * 2049]}).status_code, 400)
 
     def test_api_key_enforced_when_set(self):
         client = TestClient(create_app(api_key="s3cret"))
         self.assertEqual(client.get("/api/v1/lookup", params={"q": "x"}).status_code, 401)
         self.assertEqual(client.get("/api/v1/lookup", params={"q": "x"}, headers={"X-API-Key": "bad"}).status_code, 401)
         self.assertEqual(client.post("/api/v1/lookup", json={"queries": ["x"]}).status_code, 401)
-        self.assertEqual(client.get("/api/v1/lookup", params={"q": "x"}, headers={"X-API-Key": "s3cret"}).status_code, 200)
+        self.assertEqual(client.get("/api/v1/lookup", params={"q": "x"}, headers={"X-API-Key": "s3cret"}).status_code, 400)
         self.assertEqual(client.post("/api/v1/lookup", json={"queries": ["x"]},
                                      headers={"X-API-Key": "s3cret"}).status_code, 200)
-
-    def test_api_key_from_env(self):
-        with mock.patch.dict("os.environ", {"PART_FINDER_API_KEY": "k"}):
-            client = TestClient(create_app())
-        self.assertEqual(client.get("/api/v1/lookup", params={"q": "x"}).status_code, 401)
-
-    def test_no_auth_when_unset(self):
-        with mock.patch.dict("os.environ", clear=False) as env:
-            env.pop("PART_FINDER_API_KEY", None)
-            client = TestClient(create_app())
-        self.assertEqual(client.get("/api/v1/lookup", params={"q": "x"}).status_code, 200)
 
     def test_legacy_path_kept_with_same_guards(self):
         client = TestClient(create_app(api_key="s3cret", max_batch=2))
         key = {"X-API-Key": "s3cret"}
         self.assertEqual(client.get("/lookup", params={"q": "x"}).status_code, 401)
         self.assertEqual(client.get("/lookup", params={"q": "x"}, headers=key).status_code, 200)
-        self.assertEqual(client.post("/lookup", json={"queries": ["x"] * 3}, headers=key).status_code, 422)
-        paths = client.get("/openapi.json").json()["paths"]
+        self.assertEqual(client.post("/lookup", json={"queries": ["x"] * 3}, headers=key).status_code, 400)
+        paths = client.app.openapi()["paths"]
         self.assertTrue(paths["/lookup"]["get"].get("deprecated"))
         self.assertFalse(paths["/api/v1/lookup"]["get"].get("deprecated", False))
 
@@ -213,33 +197,33 @@ class ServerErrorTextTest(HostPolicyMixin, unittest.TestCase):
     def setUp(self):
         self.client = TestClient(create_app())
 
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_upstream_exception_text_hidden(self, get):
         get.side_effect = requests.ConnectionError("HTTPConnectionPool(host='db.internal', port=6379)")
-        body = self.client.get("/api/v1/lookup", params={"q": "REV-11-2159"}).json()
+        body = self.client.get("/lookup", params={"q": "REV-11-2159"}).json()
         self.assertEqual(body[0]["error"], "upstream error")
         self.assertNotIn("internal", str(body))
         self.assertNotIn("6379", str(body))
 
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_blocked_redirect_text_hidden(self, get):
         get.return_value = _redirect("http://10.1.2.3:9999/")
-        body = self.client.get("/api/v1/lookup", params={"q": "REV-11-2159"}).json()
+        body = self.client.get("/lookup", params={"q": "REV-11-2159"}).json()
         self.assertEqual(body[0]["error"], "upstream error")
         self.assertNotIn("10.1.2.3", str(body))
 
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_http_404_is_not_found(self, get):
         r = _ok()
         r.status_code = 404
-        r.raise_for_status.side_effect = requests.HTTPError("404 Client Error: Not Found for url: http://x")
+        r.raise_for_status.side_effect = requests.HTTPError("404 Client Error: Not Found for url: http://x", response=r)
         get.return_value = r
-        body = self.client.get("/api/v1/lookup", params={"q": "REV-11-2159"}).json()
+        body = self.client.get("/lookup", params={"q": "REV-11-2159"}).json()
         self.assertEqual(body[0]["error"], "not found")
 
     def test_unexpected_exception_hidden(self):
         with mock.patch("server.resolve", side_effect=RuntimeError("secret detail")):
-            body = self.client.get("/api/v1/lookup", params={"q": "WCP-1"}).json()
+            body = self.client.get("/lookup", params={"q": "WCP-1"}).json()
         self.assertEqual(body[0]["error"], "upstream error")
 
 
@@ -317,7 +301,7 @@ class UrlCacheKeyTest(unittest.TestCase):
 
 
 class BodyCapAndRedirectTest(HostPolicyMixin, unittest.TestCase):
-    @mock.patch("parsers.requests.get")
+    @mock.patch("netguard.http_get")
     def test_redirect_without_location_raises(self, get):
         get.return_value = mock.Mock(status_code=301, headers={})
         with self.assertRaises(FetchError):
@@ -331,7 +315,7 @@ class BodyCapAndRedirectTest(HostPolicyMixin, unittest.TestCase):
         self.assertIsNone(out)
         self.assertEqual(um.get("https://s.com", "A-1"), "https://s.com/products/a")
 
-    @mock.patch("tools.requests.post")
+    @mock.patch("netguard.http_post")
     def test_graphql_body_capped(self, post):
         r = _ok(b"x" * 100)
         post.return_value = r
@@ -411,7 +395,7 @@ class UpcServerTest(unittest.TestCase):
 
     def _get(self, code, **search_upc):
         with mock.patch("tools.BigCommerceSearchTool.search_upc", **search_upc):
-            return self.client.get("/api/v1/lookup", params={"q": code}).json()
+            return self.client.get("/lookup", params={"q": code}).json()
 
     def test_hit(self):
         hit = {"name": "NEO Vortex", "sku": "REV-21-1652", "price": "90.00", "in_stock": True,
