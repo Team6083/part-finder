@@ -160,6 +160,10 @@ class V1BatchTest(ApiTestCase):
         e = self.assertError(client.post("/api/v1/lookup", json={"queries": ["a"] * 3}), 400, "invalid_request")
         self.assertEqual([(f["field"], f["code"]) for f in e["details"]["fields"]], [("queries", "too_long")])
 
+    def test_deeply_nested_json_is_400(self):
+        r = self.client.post("/api/v1/lookup", content=b"[" * 200_000)
+        self.assertEqual((r.status_code, r.json()["error"]["code"]), (400, "invalid_request"))
+
     def test_auth_is_checked_before_the_body(self):
         client = TestClient(create_app(api_key="k"))
         r = client.post("/api/v1/lookup", content=b"{nope")

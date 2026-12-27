@@ -252,7 +252,7 @@ the `?`). `LOG_LEVEL=debug` adds which tool handled each lookup.
 
 On SIGTERM `/readyz` returns 503 at once, the API keeps accepting connections for about 5 seconds (time for
 Kubernetes to take the pod out of the endpoints), then it stops accepting and waits up to `SHUTDOWN_TIMEOUT`
-for requests in flight. Set `terminationGracePeriodSeconds` above `SHUTDOWN_TIMEOUT` + 5s. Any startup
+for requests in flight. Lookups still running after that are abandoned and the process exits. Set `terminationGracePeriodSeconds` above `SHUTDOWN_TIMEOUT` + 5s. Any startup
 failure, including a port in use, exits with code 1.
 
 ### Outbound requests (SSRF)

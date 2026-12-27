@@ -213,7 +213,7 @@ def create_app(store: Store | None = None, ttl: float | None = None,
         raw = await request.body()
         try:
             data = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: nested too deeply
             raise invalid_request([field_error("body", "invalid", "The body must be valid JSON.")]) from None
         try:
             return BatchRequest.model_validate(data).queries

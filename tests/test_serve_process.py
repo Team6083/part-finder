@@ -38,8 +38,8 @@ class Server:
                     "APP_VERSION": "9.9.9", "APP_COMMIT": "deadbee", **env}
         self.env = {k: v for k, v in self.env.items() if v is not None}
 
-    def start(self):
-        self.proc = subprocess.Popen([sys.executable, "main.py", "serve"], cwd=ROOT, env=self.env,
+    def start(self, *command):
+        self.proc = subprocess.Popen(command or [sys.executable, "main.py", "serve"], cwd=ROOT, env=self.env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.time() + 15
         while time.time() < deadline:
@@ -136,6 +136,23 @@ class ServeProcessTest(unittest.TestCase):
         self.assertEqual(s.proc.returncode, 0)
         with self.assertRaises(OSError):
             http(s.api, "/api/v1/lookup?q=x")
+
+    def test_shutdown_timeout_bounds_a_stuck_lookup(self):
+        # The real server, with a lookup that blocks far longer than SHUTDOWN_TIMEOUT.
+        script = ("import sys, time, server, serve; serve.DRAIN_DELAY = 0.2; "
+                  "server.resolve = lambda q, *a, **k: (lambda _: time.sleep(60), q); "
+                  "sys.argv = ['main.py', 'serve']; import main; main.main()")
+        s = Server(SHUTDOWN_TIMEOUT="1s").start(sys.executable, "-c", script)
+        self.addCleanup(s.stop)
+        with socket.create_connection(("127.0.0.1", s.api), timeout=5) as c:
+            c.sendall(b"GET /api/v1/lookup?q=x HTTP/1.1\r\nHost: x\r\n\r\n")
+            time.sleep(0.5)
+            t0 = time.time()
+            s.proc.send_signal(signal.SIGTERM)
+            out, _ = s.proc.communicate(timeout=15)
+        self.assertLess(time.time() - t0, 5)
+        self.assertEqual(s.proc.returncode, 0)
+        self.assertIn('"msg": "stopped"', out)  # logs are flushed before the exit
 
     def test_ops_listener_can_be_turned_off(self):
         s = Server(METRICS_LISTEN_ADDR="off")
