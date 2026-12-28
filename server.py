@@ -65,7 +65,7 @@ class LookupItem(BaseModel):
     status: Literal["ok", "error"]
     name: str = ""
     sku: str = ""
-    price: str = Field("", description="Decimal string, e.g. `9.99`.")
+    price: str = Field("", description="Decimal string, e.g. `9.99`. For source `first_choice`, the unit is FIRST Choice Credits.")
     inStock: bool | None = None
     stockStatus: str = Field("", description="`in_stock`, `out_of_stock`, `preorder` or `unknown`; empty on error.")
     source: str = ""

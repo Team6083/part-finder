@@ -346,7 +346,8 @@ components:
         price:
           type: string
           title: Price
-          description: Decimal string, e.g. `9.99`.
+          description: Decimal string, e.g. `9.99`. For source `first_choice`, the unit is FIRST Choice
+            Credits.
           default: ''
         inStock:
           anyOf:

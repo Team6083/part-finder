@@ -100,7 +100,7 @@ class RoutingTest(unittest.TestCase):
             "wcproducts.com", "www.wcproducts.com", "andymark.com", "www.andymark.com",
             "revrobotics.com", "www.revrobotics.com", "thethriftybot.com", "www.thethriftybot.com",
             "gobilda.com", "www.gobilda.com", "swervedrivespecialties.com", "www.swervedrivespecialties.com",
-            "store.ctr-electronics.com"})
+            "store.ctr-electronics.com", "firstchoicebyandymark.com"})
 
 
 class FetchTest(HostPolicyMixin, unittest.TestCase):

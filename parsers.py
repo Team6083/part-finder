@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import requests
 from decimal import Decimal, InvalidOperation
 from bs4 import BeautifulSoup
@@ -291,6 +292,35 @@ def parse_shopify_rest(url, variant_urls: bool = True) -> list[dict]:
             "url":          f"{clean}?variant={v['id']}" if multi and v["id"] else url,
         })
     return results
+
+
+def parse_first_choice(url: str, html: str) -> list[dict]:
+    soup = BeautifulSoup(html, "html.parser")
+    title_node = soup.select_one(".product-name h1")
+    sku_node = soup.select_one(".sku .value")
+    title = title_node.get_text(" ", strip=True) if title_node else ""
+    sku = sku_node.get_text(strip=True) if sku_node else ""
+    if not title or not sku:
+        # A 200 without product data may be a temporary store failure. Only cache a real miss.
+        raise FetchError("FIRST Choice page is missing product data (name or SKU)")
+    # On-hand stock includes units reserved in other teams' carts.
+    stock = soup.select_one(".availability .stock.available .value")
+    quantity = stock.get_text(strip=True).replace(",", "") if stock else ""
+    available = int(quantity) > 0 if re.fullmatch(r"-?\d+", quantity) else None
+    if available is None and soup.select_one(".availability .outofstock"):
+        available = False
+    price = soup.select_one(".product-price")
+    text = price.get_text(" ", strip=True) if price else ""
+    credits = re.fullmatch(r"FIRST Choice Credits:\s*(\d+(?:,\d{3})*(?:\.\d+)?)", text, re.IGNORECASE)
+    return [{
+        "name": title,
+        "sku": sku,
+        "price": credits[1].replace(",", "") if credits else "",
+        "in_stock": available,
+        "stock_status": "unknown" if available is None else ("in_stock" if available else "out_of_stock"),
+        "source": "first_choice",
+        "url": url,
+    }]
 
 
 def _parse_offer(offer: dict) -> tuple:

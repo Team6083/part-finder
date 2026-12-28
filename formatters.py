@@ -22,7 +22,10 @@ def format_human(result, error, query: str) -> str:
     if error:
         return f"{sep}\n  {query}\n  ERROR  {error}\n"
     stock = STOCK_LABEL.get(result["stock_status"], result["stock_status"])
-    price = f"${result['price']}" if result["price"] else "—"
+    price = "—"
+    if result["price"]:
+        price = (f"{result['price']} FIRST Choice Credits" if result["source"] == "first_choice"
+                 else f"${result['price']}")
     return (
         f"{sep}\n"
         f"  {result['name']}\n"

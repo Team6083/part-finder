@@ -1,7 +1,7 @@
 # part-finder
 
 Robotics parts price and stock lookup — CLI and HTTP API.
-Supports WCP, AndyMark, REV Robotics, ThriftyBot, goBILDA, CTR Electronics, and Swerve Drive Specialties (URL only).
+Supports WCP, AndyMark, FIRST Choice by AndyMark, REV Robotics, ThriftyBot, goBILDA, CTR Electronics, and Swerve Drive Specialties (URL only).
 
 ## Setup
 
@@ -24,6 +24,10 @@ Reads one SKU, UPC barcode, or URL per line from stdin.
 
 ```bash
 echo "WCP-1838" | python main.py
+
+# FIRST Choice by AndyMark, priced in credits
+echo "fc-blowdup" | python main.py
+echo "https://firstchoicebyandymark.com/fc-blowdup" | python main.py --format tsv
 
 # UPC-A (12 digits) or EAN-13 / GTIN-14 with leading zeros
 echo "722787604379" | python main.py
@@ -273,12 +277,17 @@ at 5 MB. (`pipe` has no such limits: its generic URL fallback fetches any URL yo
 |---|---|---|
 | `WCP-XXXX` | [West Coast Products](https://wcproducts.com) | Shopify product by handle (SKU = handle), Storefront search fallback |
 | `am-XXXX` / `am-XXXX_VAR` | [AndyMark](https://www.andymark.com) | Shopify Storefront search, catalog fallback |
+| `fc-…` (e.g. `fc-blowdup`) | [FIRST Choice by AndyMark](https://firstchoicebyandymark.com) | Product page by SKU or URL |
 | `REV-XX-XXXX` | [REV Robotics](https://www.revrobotics.com) | JSON-LD (SKU = URL handle) |
 | `TTB-XXXX` | [ThriftyBot](https://www.thethriftybot.com) | Shopify Storefront search, catalog fallback |
 | `XXXX-XXXX-XXXX` | [goBILDA](https://www.gobilda.com) | BigCommerce search + JSON-LD |
 | `XX-XXXXXX` (e.g. `14-806777`) | [CTR Electronics](https://store.ctr-electronics.com) | Shopify Storefront search, catalog fallback. Only CTRE's own `XX-XXXXXX` parts; bundles (`BDL-…`), licenses (`LIC-…`) and gift cards by URL. Resold `WCP-XXXX` SKUs go to WCP |
 | `XXXXXXXXXXXX` (12–14 digits) | UPC / EAN barcode: goBILDA, then REV Robotics | BigCommerce search by UPC, verified against the page's UPC (and, on REV variant pages, each option's UPC) |
 | (URL only) | [Swerve Drive Specialties](https://www.swervedrivespecialties.com) | Shopify product by handle — products have no SKUs, so only product URLs are accepted |
+
+For `source=first_choice`, `price` is in **FIRST Choice Credits**. A product URL returns the
+FIRST Choice number and uses **Qty Available** for stock, excluding units held in carts.
+Bare SKUs work when the lowercase SKU is the URL slug.
 
 UPC lookup only covers goBILDA and REV Robotics. AndyMark and ThriftyBot have no barcodes
 set on their products. WCP does set Shopify variant barcodes, but UPC lookup there isn't implemented yet.
@@ -357,7 +366,7 @@ part-finder/
 ├── config.py       # environment variables, validated together
 ├── logging_setup.py# JSON logging
 ├── netguard.py     # outbound HTTP: public IPs only, no proxies
-├── parsers.py      # HTTP fetch, Shopify Storefront API / .js, JSON-LD
+├── parsers.py      # HTTP fetch, Shopify Storefront API / .js, JSON-LD, FIRST Choice HTML
 ├── throttle.py     # per-store request limits and cooldowns after a 429
 ├── store.py        # Store interface; memory and SQLite backends
 ├── cache.py        # UrlMap; MemoryCache and FileCache under the simple stores
