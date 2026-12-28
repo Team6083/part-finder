@@ -1,3 +1,4 @@
+import time
 from unittest.mock import patch
 
 import pytest
@@ -27,9 +28,9 @@ PRODUCT = """
 """
 
 
-def page(html):
+def page(html, status=200):
     response = requests.Response()
-    response.status_code = 200
+    response.status_code = status
     response._content = html.encode()
     response._content_consumed = True
     return response
@@ -52,7 +53,8 @@ def test_sku_verifies_first_choice_number_and_displays_credits(get):
 
 
 @pytest.mark.parametrize("quantity, expected, status", [
-    ("0", False, "out_of_stock"), ("1,000", True, "in_stock"), ("", None, "unknown"),
+    ("-2", False, "out_of_stock"), ("0", False, "out_of_stock"),
+    ("1,000", True, "in_stock"), ("", None, "unknown"),
 ])
 @patch("netguard.http_get")
 def test_product_url_uses_available_quantity(get, quantity, expected, status):
@@ -62,6 +64,38 @@ def test_product_url_uses_available_quantity(get, quantity, expected, status):
     assert error is None
     assert items[0]["in_stock"] is expected
     assert items[0]["stock_status"] == status
+
+
+@pytest.mark.parametrize("html", [
+    "<html>Maintenance</html>",
+    PRODUCT.replace("Battery (CAREFUL!)", " "),
+    PRODUCT.replace("fc-blowdup", ""),
+])
+@patch("netguard.http_get")
+def test_incomplete_product_page_is_unavailable(get, html):
+    get.return_value = page(html)
+    search, query = resolve("fc-blowdup", build_rules(), allow_generic=False)
+    result, error = search(query)
+    assert result is None and error_kind(error) == "unavailable"
+
+
+@patch("netguard.http_get")
+def test_incomplete_page_preserves_cached_product_until_a_real_404(get):
+    store = MemoryStore()
+    rules = build_rules(store, ttl=60, max_stale=600)
+    search, query = resolve("fc-blowdup", rules, allow_generic=False)
+    store.put_products(BASE, {query: {"price": "100"}}, time.time() - 120)
+    get.side_effect = [page("Maintenance"), page("Not found", status=404)]
+
+    result, error = search(query)
+    assert error is None and result["stale"] and result["price"] == "100"
+    assert not store.get_misses(BASE, [query])
+    assert store.get_products(BASE, [query])
+
+    result, error = search(query)
+    assert result is None and error_kind(error) == "not_found"
+    assert store.get_misses(BASE, [query])
+    assert not store.get_products(BASE, [query])
 
 
 @patch("netguard.http_get")
