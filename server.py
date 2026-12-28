@@ -130,8 +130,7 @@ def create_app(store: Store | None = None, ttl: float | None = None,
         title="Part Finder",
         summary="Robotics parts price and stock lookup.",
         description=(
-            "Looks up a part by SKU, UPC/EAN barcode or product URL at the supported stores. "
-            "The FIRST Choice /everything URL returns one item per listed product.\n\n"
+            "Looks up a part by SKU, UPC/EAN barcode or product URL at the supported stores.\n\n"
             "Errors always use `{\"error\": {\"code\", \"message\", \"details\"}}`. The unversioned "
             "`/lookup` paths are deprecated and keep their original response shape."
         ),

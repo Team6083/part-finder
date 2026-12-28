@@ -25,18 +25,6 @@ PRODUCT = """
 </div>
 <!-- <div class="product-price">$6.99</div> -->
 """
-LISTING = """
-<div class="product-item">
-    <div class="picture stock-zero"></div>
-    <h2 class="product-title"><a href="/fc-audio">Audio &amp; Cable</a></h2>
-    <span class="price actual-price">FIRST Choice Credits: 12</span>
-</div>
-<div class="product-item">
-    <div class="picture"></div>
-    <h2 class="product-title"><a href="/motor-winding">Winding (fc-1/2motor)</a></h2>
-    <span class="price actual-price">FIRST Choice Credits: 0</span>
-</div>
-"""
 
 
 def page(html):
@@ -77,19 +65,16 @@ def test_product_url_uses_available_quantity(get, quantity, expected, status):
 
 
 @patch("netguard.http_get")
-def test_everything_api_returns_and_caches_the_page_in_order(get):
-    get.return_value = page(LISTING)
+def test_product_api_caches_the_result(get):
+    get.return_value = page(PRODUCT.format(quantity="573"))
     client = TestClient(create_app(store=MemoryStore()))
-    url = BASE + "/everything"
+    url = BASE + "/fc-blowdup"
     for _ in range(2):
         response = client.get("/api/v1/lookup", params={"q": url})
         assert response.status_code == 200
-        audio, winding = response.json()["items"]
-        assert audio["name"] == "Audio & Cable"
-        assert audio["sku"] == "fc-audio" and audio["price"] == "12"
-        assert audio["stockStatus"] == "out_of_stock"
-        assert winding["sku"] == "" and winding["price"] == "0"
-        assert winding["inStock"] is True
-        assert winding["url"] == BASE + "/motor-winding"
-        assert winding["source"] == "first_choice"
+        item, = response.json()["items"]
+        assert item["sku"] == "fc-blowdup"
+        assert item["price"] == "100"
+        assert item["inStock"] is True
+        assert item["source"] == "first_choice"
     assert get.call_count == 1
